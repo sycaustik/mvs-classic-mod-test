@@ -541,6 +541,7 @@ impl Launcher {
             force,
             threads: 0,
             mods: Vec::new(),
+            store: None,
         };
         self.m.build = Build::default();
         match Worker::start(WorkerOp::Run, &req) {
@@ -928,7 +929,7 @@ impl Launcher {
     /// layer to take out.
     fn mods_pending(&self, host: &Host) -> bool {
         let (paks, _) = self.mods.paks();
-        if paks.is_empty() && !mvs_import::mods::layer_dir(&Self::store(host)).exists() {
+        if paks.is_empty() && !mvs_import::mods::has_layer(&Self::store(host)) {
             return false;
         }
         if self.mods_built.as_ref().is_some_and(|b| *b == mods::stamp(&paks)) {

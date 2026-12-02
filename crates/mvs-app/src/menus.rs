@@ -657,6 +657,14 @@ impl MenuHost {
         shell.music.tick = shell.music.tick.wrapping_add(1);
 
         online_before(shell, &mut self.screen.view);
+        let store_dir = shell.store().map(|s| s.dir().to_path_buf());
+        shell.mods.poll(
+            &mut self.screen.view.session.mods,
+            &mut shell.window,
+            &shell.data,
+            &shell.settings,
+            store_dir.as_deref(),
+        );
         // (the custom maps' pictures swap in once their maker ends; a scripted run waits for it, before its first
         // frame)
         if let Some(r) = &shell.renderer {
@@ -672,6 +680,8 @@ impl MenuHost {
             audio,
             music,
             session,
+            data,
+            mods,
             window,
             swap,
             renderer,
@@ -830,6 +840,11 @@ impl MenuHost {
             if exit.is_none() && matches!(go, Go::Stay) && self.screen.view.session.quit {
                 go = Go::Quit;
             }
+            if exit.is_none() && matches!(go, Go::Stay) && matches!(self.level, Level::Menu) && mods.take_reload_ready()
+            {
+                self.screen.view.session.mods.reopen = self.screen.view.session.mods.open;
+                go = Go::ReloadStore;
+            }
             if exit.is_some() || !matches!(go, Go::Stay) {
                 self.screen.remove(&mut run);
             }
@@ -838,8 +853,12 @@ impl MenuHost {
         {
             let replays = &mut self.screen.view.session.replays;
             if replays.wanted || !replays.cmds.is_empty() {
-                crate::replay::list::serve(replays, &shell.data);
+                crate::replay::list::serve(replays, data);
             }
+        }
+        // (the port's own) the in-game Mods screen's commands
+        if matches!(go, Go::Stay) {
+            mods.serve_cmds(&mut self.screen.view.session.mods, window, data, settings, store_dir.as_deref());
         }
         if let Some(h) = online.as_ref() {
             // (a main menu that stays: the one a party's member follows its leader's queue from)

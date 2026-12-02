@@ -6,16 +6,18 @@ the match itself is the same for everyone.
 
 ## Adding a mod
 
-Open the launcher's **Mods** page (the cube button left of the settings cogwheel at the launcher's top right; the more menu beside PLAY has **Open mods folder**). There are three ways to add one:
+Mods can be managed from either the launcher's **Mods** page (the cube button left of the settings cogwheel at the launcher's top right; the more menu beside PLAY has **Open mods folder**) or directly in-game from the Main Menu's **MODS** screen. Both share the same `<data>/mods` folder and `mods.json`. There are three ways to add a mod:
 
 1. **Open mods folder** and put the mod's `.pak` file in it. A mod in a folder of its own inside it works too (one
    level down).
 2. **Add mod...** and choose a `.pak`, or the `.zip` a mod site ships it in: the paks and their `.sig` files are taken
    out of the zip, the rest is left.
-3. Drag a `.pak` or `.zip` onto the launcher's window.
+3. Drag a `.pak` or `.zip` onto the launcher window, or onto the game window while the in-game **MODS** screen is open.
 
-A new mod is on at once. The next PLAY applies the mods before the game starts (about ten seconds a mod the first
-time; **Apply now** does it at once). If an apply fails, the launcher says why and offers to play without mods.
+A new mod is on at once. In the launcher, the next PLAY applies the mods before the game starts (about ten seconds a
+mod the first time; **Apply now** does it at once). In-game, **APPLY NOW** builds the mod layer in the background and
+reloads visuals, menus and audio live without restarting the game. If an apply fails, the screen says why and offers
+to disable all mods and recover.
 
 ## What works and what does not
 

@@ -437,17 +437,34 @@ fn state(req: &ImportRequest) -> Result<ImportState, Say> {
 /// The mods op: the layer of `req.mods` built over the store's beta, its report's problems logged.
 fn apply(req: &ImportRequest, out: &Out, cancel: &Arc<AtomicBool>) -> Result<(), Say> {
     let t0 = Instant::now();
-    let build = setup::build_list().map_err(error)?;
-    if let Some(why) = setup_holds(&req.data_root, &build) {
-        return Err(Say::Unusable { why });
+    let root = req.store.clone().unwrap_or_else(|| store_dir(&req.data_root));
+    if req.mods.is_empty() {
+        mvs_import::mods::clear_layer(&root).map_err(error)?;
+        out.log(LogLevel::Info, Say::ImportDone { secs: t0.elapsed().as_secs_f64() });
+        out.send(&ImportEvent::Done { kinds: Vec::new() });
+        return Ok(());
     }
-    let rec = read_setup(&req.data_root).ok_or(Say::NoBetaChosen)?;
-    let exe = setup::exe_beside_paks(&rec.paks);
+    let build = setup::build_list().map_err(error)?;
+    let paks = if !req.paks.as_os_str().is_empty() {
+        let p = setup::paks_folder_of(&req.paks);
+        if p.as_os_str().is_empty() {
+            return Err(Say::NoGameFiles { dir: req.paks.clone() });
+        }
+        if let Some(why) = folder_changed(&p, &build) {
+            return Err(Say::Unusable { why });
+        }
+        p
+    } else {
+        if let Some(why) = setup_holds(&req.data_root, &build) {
+            return Err(Say::Unusable { why });
+        }
+        read_setup(&req.data_root).ok_or(Say::NoBetaChosen)?.paks
+    };
+    let exe = setup::exe_beside_paks(&paks);
     let key = setup::key_from_exe(&exe).map_err(|e| Say::KeyUnread { exe: exe.clone(), detail: e.to_string() })?;
-    let files: Vec<PathBuf> = build.paks.iter().map(|p| rec.paks.join(&p.name)).collect();
+    let files: Vec<PathBuf> = build.paks.iter().map(|p| paks.join(&p.name)).collect();
     let set = Arc::new(PakSet::open(&files, &key).map_err(error)?);
     let free = free_memory().min(super::job::own_memory_cap().unwrap_or(u64::MAX));
-    let root = store_dir(&req.data_root);
     let opts = ImportOptions {
         store: root.clone(),
         threads: (req.threads > 0).then_some(req.threads),

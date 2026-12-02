@@ -198,6 +198,13 @@ pub struct MenuMusic {
 }
 
 impl MenuMusic {
+    /// Clears state tied to the previous sound engine instance (called when the store closes for a live reload).
+    pub fn reset(&mut self) {
+        self.playing = false;
+        self.visits = 0;
+        self.held.clear();
+    }
+
     /// The title screen's sound before it shows: the music's pieces the title and the main menu play and the menus'
     /// events held. Unverified: the three playlists of the menus are held from the start, and the menu scope is every
     /// `ui_` event and every other one the menus' code posts by name but the music's (the announcer's

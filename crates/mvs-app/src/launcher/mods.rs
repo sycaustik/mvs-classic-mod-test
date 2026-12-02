@@ -179,6 +179,13 @@ impl Mods {
         changed
     }
 
+    /// Re-reads `mods.json` from disk and brings it in line with the mods folder (picks up edits made outside this
+    /// process).
+    pub fn reload(&mut self) {
+        self.list = ModList::load(&self.file);
+        self.rescan();
+    }
+
     /// The look of each second, and an add that ended; true when the list or a file changed.
     pub fn poll(&mut self) -> bool {
         let mut done = false;

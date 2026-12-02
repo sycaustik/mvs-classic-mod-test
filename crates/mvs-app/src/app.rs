@@ -150,6 +150,8 @@ pub struct Shell {
     /// (the port's own) The custom maps' pictures: registered with the renderer's assets when the store opens, their
     /// maker started for the missing ones (`crate::map_pictures`).
     pub map_pictures: crate::map_pictures::MapPictures,
+    /// (the port's own) In-game Mods screen host: folder watch, add thread and background mod-layer worker.
+    pub mods: crate::mods_host::ModsHost,
     want_ui: bool,
     want_audio: bool,
     audio_backend: Backend,
@@ -175,6 +177,7 @@ impl Shell {
     /// The window, the GPU and its swap chain, the devices, the settings; the store's parts when `o.store` is given.
     pub fn new(o: &ShellOptions) -> Result<Box<Shell>> {
         let window = Window::new("MVS Classic", o.size, o.full_screen)?;
+        window.accept_drops();
         let gpu = Gpu::new(o.adapter.as_deref(), false);
         // (Linux: no Vulkan driver DXVK can use is said in a box; the error then ends the program)
         #[cfg(not(windows))]
@@ -218,6 +221,7 @@ impl Shell {
             weather: None,
             rave_tier: None,
             map_pictures: crate::map_pictures::MapPictures::default(),
+            mods: crate::mods_host::ModsHost::new(&o.data),
             want_ui: o.ui,
             want_audio: o.audio,
             audio_backend: if o.audio_offline { Backend::Offline } else { Backend::Wasapi },
@@ -314,11 +318,39 @@ impl Shell {
         // (a maker at work ends with its job: it reads the store's packs)
         self.map_pictures = crate::map_pictures::MapPictures::default();
         self.audio = None;
+        self.music.reset();
         self.ui = None;
         self.apply.store_closed();
         if let Some(r) = self.renderer.take() {
             self.gpu = Some(r.into_gpu());
         }
+    }
+
+    /// Reopens the open store over a freshly applied or cleared mod layer without restarting the game: drops all pack
+    /// handles, sweeps unreferenced layer packs left open on Windows, opens the store again and preloads menu audio.
+    /// Falls back cleanly to the vanilla base store if opening over the new layer fails.
+    pub fn reload_store(&mut self) -> Result<()> {
+        let Some(dir) = self.store().map(|s| s.dir().to_path_buf()) else {
+            return Ok(());
+        };
+        self.close_store();
+        if let Err(e) = mvs_import::mods::sweep_layer(&dir) {
+            eprintln!("mvs: sweep mod layer: {e}");
+        }
+        if let Err(e) = self.open_store(&dir) {
+            eprintln!("mvs: hot-reload failed over mod layer ({e}): falling back to base store");
+            let _ = mvs_import::mods::clear_layer(&dir);
+            let _ = mvs_import::mods::sweep_layer(&dir);
+            self.open_store(&dir)?;
+            self.mods.set_failed(e.to_string());
+            self.session.mods.reopen = true;
+        }
+        self.music.preload(&mut self.audio);
+        if let (Some(h), Some(ui)) = (&self.online, &self.ui) {
+            crate::online::glue::bind_tables(&mut h.borrow_mut(), &ui.menu);
+        }
+        self.mods.on_store_reloaded(&dir);
+        Ok(())
     }
 
     /// The GPU (the renderer's once a store is open).
@@ -544,6 +576,8 @@ pub enum Go {
     Match(Box<MatchStart>),
     /// The results screen over the podium after a match.
     Results(Box<crate::results::ResultsStart>),
+    /// Reopens the store over an updated mod layer and returns to the main menu.
+    ReloadStore,
     Quit,
 }
 
@@ -802,6 +836,15 @@ impl App {
                     bench_line(&self.shell);
                     return Ok(());
                 }
+                Go::ReloadStore => {
+                    self.shell.reload_store()?;
+                    if let Some(s) = enter(&mut self.shell, Go::Menu(MenuReturn::default()))? {
+                        self.state = s;
+                    }
+                    first = true;
+                    last = clock.elapsed().as_secs_f64();
+                    continue;
+                }
                 go => {
                     // (after a match and its results: the stage's music is let go as it plays out under
                     // the menu's)
@@ -884,7 +927,7 @@ pub fn script_frame(
 /// The screen `go` opens (None: Stay and Quit open none).
 fn enter(shell: &mut Shell, go: Go) -> Result<Option<State>> {
     Ok(Some(match go {
-        Go::Stay | Go::Quit => return Ok(None),
+        Go::Stay | Go::Quit | Go::ReloadStore => return Ok(None),
         Go::Title => State::Title(Box::new(MenuHost::title(shell)?)),
         Go::Menu(ret) => State::Menu(Box::new(MenuHost::new(shell, ret)?)),
         Go::PreMatch(start) => State::Menu(Box::new(MenuHost::pre_match(shell, *start)?)),

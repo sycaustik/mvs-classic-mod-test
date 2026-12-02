@@ -25,6 +25,7 @@ pub mod match_lab;
 pub mod match_sweep;
 pub mod menu_audio;
 pub mod menus;
+pub mod mods_host;
 pub mod online;
 pub mod pause;
 pub mod perf;

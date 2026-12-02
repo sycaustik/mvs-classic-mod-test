@@ -53,6 +53,9 @@ pub struct ImportRequest {
     /// state op's `mods_stale` against them.
     #[serde(default)]
     pub mods: Vec<PathBuf>,
+    /// (the port's own) Explicit store folder for the mods op (None: `store_dir(&data_root)`).
+    #[serde(default)]
+    pub store: Option<PathBuf>,
 }
 
 /// The worker's operations (`--import-worker <op>`).
