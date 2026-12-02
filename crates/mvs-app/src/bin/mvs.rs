@@ -393,14 +393,14 @@ fn parse(it: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--gauntlet" => {
                 let v = it.next().ok_or("--gauntlet: no value")?;
-                if !mvs_protocol::roster::CHARACTERS.contains(&v.as_str()) {
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
                     return Err(format!("--gauntlet: {v} is not a fighter"));
                 }
                 a.gauntlet = Some(v);
             }
             "--character" => {
                 let v = it.next().ok_or("--character: no value")?;
-                if !mvs_protocol::roster::CHARACTERS.contains(&v.as_str()) {
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
                     return Err(format!("--character: {v} is not a roster key"));
                 }
                 a.character = Some(v);
@@ -408,7 +408,9 @@ fn parse(it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--swim-test" => {
                 let keys: Vec<String> =
                     it.next().ok_or("--swim-test: no value")?.split(',').map(str::to_owned).collect();
-                if let Some(k) = keys.iter().find(|k| !mvs_protocol::roster::CHARACTERS.contains(&k.as_str())) {
+                if let Some(k) = keys.iter().find(|k| {
+                    k.is_empty() || !k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                }) {
                     return Err(format!("--swim-test: {k} is not a roster key"));
                 }
                 o.swim_test = true;
@@ -417,7 +419,9 @@ fn parse(it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--fighters" => {
                 let keys: Vec<String> =
                     it.next().ok_or("--fighters: no value")?.split(',').map(str::to_owned).collect();
-                if let Some(k) = keys.iter().find(|k| !mvs_protocol::roster::CHARACTERS.contains(&k.as_str())) {
+                if let Some(k) = keys.iter().find(|k| {
+                    k.is_empty() || !k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                }) {
                     return Err(format!("--fighters: {k} is not a roster key"));
                 }
                 a.fighters = Some(keys);
@@ -811,6 +815,29 @@ fn run(a: Args) -> mvs_app::Result<()> {
         let hub = shell.online.get_or_insert_with(|| mvs_app::online::glue::start_offline(&shell.data)).clone();
         hub.borrow_mut().fake_lobbies =
             a.fake_lobbies.map(|count| mvs_app::online::fake_lobbies::FakeLobbies { count, icons: Vec::new() });
+    }
+    if let Some(store) = shell.store()
+        && (a.gauntlet.is_some() || a.character.is_some() || a.swim_test.is_some() || a.fighters.is_some())
+    {
+        let idx = mvs_data::index(store).map_err(|e| mvs_app::Error::Match(format!("gamedata index: {e}")))?;
+        let check = |flag: &str, k: &str| -> mvs_app::Result<()> {
+            if !idx.characters.iter().any(|c| c == k) {
+                return Err(mvs_app::Error::Match(format!("{flag}: {k} is not a roster key")));
+            }
+            Ok(())
+        };
+        if let Some(k) = &a.gauntlet {
+            check("--gauntlet", k)?;
+        }
+        if let Some(k) = &a.character {
+            check("--character", k)?;
+        }
+        for k in a.swim_test.iter().flatten() {
+            check("--swim-test", k)?;
+        }
+        for k in a.fighters.iter().flatten() {
+            check("--fighters", k)?;
+        }
     }
     // (a replay file plays at once under a script too: its frames drive the replay's controls)
     let first = if a.run.script.active() && a.play_replay.is_none() {

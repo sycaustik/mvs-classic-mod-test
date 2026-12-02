@@ -337,6 +337,9 @@ impl Shell {
         if let Err(e) = mvs_import::mods::sweep_layer(&dir) {
             eprintln!("mvs: sweep mod layer: {e}");
         }
+        if let Err(e) = mvs_import::custom_chars::sweep_chars_layer(&dir) {
+            eprintln!("mvs: sweep custom chars layer: {e}");
+        }
         if let Err(e) = self.open_store(&dir) {
             eprintln!("mvs: hot-reload failed over mod layer ({e}): falling back to base store");
             let _ = mvs_import::mods::clear_layer(&dir);
