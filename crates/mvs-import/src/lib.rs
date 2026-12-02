@@ -27,5 +27,6 @@ pub mod lock;
 pub mod mods;
 pub mod objview;
 pub mod reads;
+pub mod relaunch;
 pub mod run;
 pub mod stage_levels;
