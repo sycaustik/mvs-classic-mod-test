@@ -1017,6 +1017,15 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|a| a == "--net-test") {
         return ExitCode::from(mvs_app::launcher::net_test::main(args.skip(1)));
     }
+    if args.peek().is_some_and(|a| a == "--inspect-relaunch") {
+        return match mvs_import::relaunch::run_inspect(args.skip(1).collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mvs: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let a = match parse(args) {
         Ok(a) => a,
         Err(e) => {
