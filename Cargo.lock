@@ -778,6 +778,7 @@ dependencies = [
  "lewton",
  "mvs-anim",
  "mvs-data",
+ "mvs-iostore",
  "mvs-material",
  "mvs-math",
  "mvs-pak",
@@ -790,6 +791,21 @@ dependencies = [
  "serde_json",
  "thiserror",
  "windows",
+ "zstd",
+]
+
+[[package]]
+name = "mvs-iostore"
+version = "0.0.0"
+dependencies = [
+ "aes",
+ "base64",
+ "flate2",
+ "indexmap",
+ "libloading",
+ "lz4_flex",
+ "serde",
+ "thiserror",
  "zstd",
 ]
 

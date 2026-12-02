@@ -63,6 +63,7 @@ tokio = { version = "=1.53.3", default-features = false, features = ["rt", "net"
 socket2 = "=0.6.5"
 png = "0.18.1"
 mvs-pak = { path = "crates/mvs-pak" }
+mvs-iostore = { path = "crates/mvs-iostore" }
 mvs-uasset = { path = "crates/mvs-uasset" }
 # zlib / deflate: the paks, the settings, mvs-dist's release zips
 flate2 = "1"

@@ -1,0 +1,305 @@
+//! UE5 Zen Package header parser (`FZenPackageSummary` UE 5.0–5.4, package `NameBatch`, `ImportMap`, and
+//! `ExportMap`), resolving top-level export names and UE class paths via [`GlobalScriptObjects`].
+
+use crate::global::{GlobalScriptObjects, MappedName, NameBatch, ObjectIndexKind, PackageObjectIndex};
+use crate::toc::Reader;
+use crate::{IoStoreError, Result};
+
+/// 72-byte `FExportMapEntry` inside a UE5 Zen Package.
+#[derive(Clone, Copy, Debug)]
+pub struct ExportMapEntry {
+    pub cooked_serial_offset: u64,
+    pub cooked_serial_size: u64,
+    pub object_name: MappedName,
+    pub outer_index: PackageObjectIndex,
+    pub class_index: PackageObjectIndex,
+    pub super_index: PackageObjectIndex,
+    pub template_index: PackageObjectIndex,
+    pub public_export_hash: u64,
+    pub object_flags: u32,
+    pub filter_flags: u8,
+}
+
+/// Summary layout variant detected from a Zen Package header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZenSummaryVersion {
+    /// UE 5.0 – 5.2 (44-byte summary ending with `GraphDataOffset`).
+    Ue50To52,
+    /// UE 5.3+ (52-byte summary ending with dependency bundle & imported package name offsets).
+    Ue53Plus,
+}
+
+/// Parsed UE5 Zen Package header.
+#[derive(Clone, Debug)]
+pub struct ZenPackageHeader {
+    pub summary_version: ZenSummaryVersion,
+    pub has_versioning_info: bool,
+    pub header_size: u32,
+    pub package_name_raw: MappedName,
+    pub package_flags: u32,
+    pub cooked_header_size: u32,
+    pub names: NameBatch,
+    pub imports: Vec<PackageObjectIndex>,
+    pub exports: Vec<ExportMapEntry>,
+}
+
+/// Resolved top-level export metadata from a Zen Package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZenExportInfo {
+    pub index: usize,
+    pub name: String,
+    pub class_path: String,
+    pub serial_offset: u64,
+    pub serial_size: u64,
+    pub is_top_level: bool,
+}
+
+const EXPORT_ENTRY_SIZE: usize = 72;
+const SUMMARY_UE50_SIZE: usize = 44;
+const SUMMARY_UE53_SIZE: usize = 52;
+
+impl ZenPackageHeader {
+    /// Parses a UE5 Zen Package header from the raw chunk bytes of an `ExportBundleData` chunk.
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let b_has_versioning = r.u32()?;
+        let header_size = r.u32()?;
+        let package_name_raw = MappedName::read(&mut r)?;
+        let package_flags = r.u32()?;
+        let cooked_header_size = r.u32()?;
+        let imported_public_export_hashes_offset = r.i32()?;
+        let import_map_offset = r.i32()?;
+        let export_map_offset = r.i32()?;
+        let export_bundle_entries_offset = r.i32()?;
+
+        if (header_size as usize) > data.len() || (header_size as usize) < SUMMARY_UE50_SIZE {
+            return Err(IoStoreError::Format(format!("invalid ZenPackage header_size {header_size}")));
+        }
+
+        // Auto-detect UE 5.3+ (52 bytes: dep headers, dep entries, imported package names at 40..52) vs UE 5.0-5.2
+        // (44 bytes: GraphDataOffset at 40..44).
+        let (summary_version, after_summary) = if data.len() >= SUMMARY_UE53_SIZE {
+            let dep_hdr = i32::from_le_bytes(data[40..44].try_into().unwrap());
+            let dep_ent = i32::from_le_bytes(data[44..48].try_into().unwrap());
+            let imp_pkg = i32::from_le_bytes(data[48..52].try_into().unwrap());
+            let hs = header_size as i32;
+            let looks_53 =
+                dep_hdr >= export_bundle_entries_offset && dep_hdr <= dep_ent && dep_ent <= imp_pkg && imp_pkg <= hs;
+            if looks_53 {
+                (ZenSummaryVersion::Ue53Plus, SUMMARY_UE53_SIZE)
+            } else {
+                (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE)
+            }
+        } else {
+            (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE)
+        };
+
+        let mut pos = after_summary;
+        if b_has_versioning != 0 {
+            // FZenPackageVersioningInfo: ZenVersion(4) + PackageVersion(8) + LicenseeVersion(4) + CustomVersions TArray(4 + n*20)
+            let mut vr = Reader::new(data);
+            vr.pos = pos;
+            vr.skip(16)?;
+            let cv_count = vr.u32()? as usize;
+            vr.skip(cv_count.checked_mul(20).ok_or_else(|| IoStoreError::Format("custom versions overflow".into()))?)?;
+            pos = vr.pos;
+        }
+
+        // Package NameBatch starts immediately after summary (+ optional versioning info).
+        let mut nr = Reader::new(data);
+        nr.pos = pos;
+        let names = NameBatch::read(&mut nr).or_else(|e| {
+            // Fallback: try the other summary size in case offsets happened to satisfy both checks.
+            if b_has_versioning == 0 {
+                let alt = if after_summary == SUMMARY_UE53_SIZE { SUMMARY_UE50_SIZE } else { SUMMARY_UE53_SIZE };
+                let mut ar = Reader::new(data);
+                ar.pos = alt;
+                NameBatch::read(&mut ar).map_err(|_| e)
+            } else {
+                Err(e)
+            }
+        })?;
+
+        // ImportMap sits between import_map_offset and export_map_offset (8 bytes per FPackageObjectIndex).
+        let imp_start = usize::try_from(import_map_offset)
+            .map_err(|_| IoStoreError::Format(format!("negative import_map_offset {import_map_offset}")))?;
+        let exp_start = usize::try_from(export_map_offset)
+            .map_err(|_| IoStoreError::Format(format!("negative export_map_offset {export_map_offset}")))?;
+        let bundle_start = usize::try_from(export_bundle_entries_offset).map_err(|_| {
+            IoStoreError::Format(format!("negative export_bundle_entries_offset {export_bundle_entries_offset}"))
+        })?;
+        let _ = imported_public_export_hashes_offset;
+
+        if imp_start > exp_start || exp_start > bundle_start || bundle_start > data.len() {
+            return Err(IoStoreError::Format(format!(
+                "inconsistent ZenPackage table offsets: import={imp_start} export={exp_start} bundle={bundle_start} len={}",
+                data.len()
+            )));
+        }
+
+        let mut ir = Reader::new(&data[imp_start..exp_start]);
+        let import_count = (exp_start - imp_start) / 8;
+        let mut imports = Vec::with_capacity(import_count);
+        for _ in 0..import_count {
+            imports.push(PackageObjectIndex(ir.u64()?));
+        }
+
+        let mut er = Reader::new(&data[exp_start..bundle_start]);
+        let export_count = (bundle_start - exp_start) / EXPORT_ENTRY_SIZE;
+        let mut exports = Vec::with_capacity(export_count);
+        for _ in 0..export_count {
+            let cooked_serial_offset = er.u64()?;
+            let cooked_serial_size = er.u64()?;
+            let object_name = MappedName::read(&mut er)?;
+            let outer_index = PackageObjectIndex(er.u64()?);
+            let class_index = PackageObjectIndex(er.u64()?);
+            let super_index = PackageObjectIndex(er.u64()?);
+            let template_index = PackageObjectIndex(er.u64()?);
+            let public_export_hash = er.u64()?;
+            let object_flags = er.u32()?;
+            let filter_flags = er.u8()?;
+            er.skip(3)?;
+            exports.push(ExportMapEntry {
+                cooked_serial_offset,
+                cooked_serial_size,
+                object_name,
+                outer_index,
+                class_index,
+                super_index,
+                template_index,
+                public_export_hash,
+                object_flags,
+                filter_flags,
+            });
+        }
+
+        Ok(Self {
+            summary_version,
+            has_versioning_info: b_has_versioning != 0,
+            header_size,
+            package_name_raw,
+            package_flags,
+            cooked_header_size,
+            names,
+            imports,
+            exports,
+        })
+    }
+
+    /// Resolves the package's own name (e.g. `/Game/Panda_Main/Characters/C031/character_C031`).
+    pub fn package_name(&self, global: Option<&GlobalScriptObjects>) -> Option<String> {
+        self.package_name_raw.resolve(Some(&self.names), global.map(|g| &g.names))
+    }
+
+    /// Lists all exports with resolved names and UE class paths (script imports via `global`, local exports via name).
+    pub fn resolved_exports(&self, global: Option<&GlobalScriptObjects>) -> Vec<ZenExportInfo> {
+        let gnames = global.map(|g| &g.names);
+        self.exports
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let name = e.object_name.resolve(Some(&self.names), gnames).unwrap_or_else(|| format!("export_{i}"));
+                let class_path = self.resolve_index(e.class_index, global);
+                ZenExportInfo {
+                    index: i,
+                    name,
+                    class_path,
+                    serial_offset: e.cooked_serial_offset,
+                    serial_size: e.cooked_serial_size,
+                    is_top_level: e.outer_index.is_null(),
+                }
+            })
+            .collect()
+    }
+
+    fn resolve_index(&self, idx: PackageObjectIndex, global: Option<&GlobalScriptObjects>) -> String {
+        match idx.kind() {
+            ObjectIndexKind::Null => "(none)".into(),
+            ObjectIndexKind::ScriptImport(_) => {
+                global.and_then(|g| g.resolve_path(idx)).unwrap_or_else(|| format!("ScriptImport({:#x})", idx.0))
+            }
+            ObjectIndexKind::Export(ei) => self
+                .exports
+                .get(ei)
+                .and_then(|e| e.object_name.resolve(Some(&self.names), global.map(|g| &g.names)))
+                .map(|n| format!("Export({n})"))
+                .unwrap_or_else(|| format!("Export({ei})")),
+            ObjectIndexKind::PackageImport { imported_package_index, imported_public_export_hash_index } => {
+                format!("PackageImport({imported_package_index}:{imported_public_export_hash_index})")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::global::test_util::encode_name_batch;
+
+    #[test]
+    fn parses_ue53_zen_package_header_and_resolves_exports() {
+        // Build global script objects with /Script/MultiVersus.CharacterData
+        let mut g_raw = encode_name_batch(&["/Script/MultiVersus", "CharacterData"]);
+        g_raw.extend_from_slice(&2i32.to_le_bytes());
+        let pkg_id = PackageObjectIndex((1u64 << 62) | 1);
+        let cls_id = PackageObjectIndex((1u64 << 62) | 2);
+        for (ni, gi, oi) in [(0u32, pkg_id.0, u64::MAX), (1u32, cls_id.0, pkg_id.0)] {
+            g_raw.extend_from_slice(&((2u32 << 30) | ni).to_le_bytes());
+            g_raw.extend_from_slice(&0u32.to_le_bytes());
+            g_raw.extend_from_slice(&gi.to_le_bytes());
+            g_raw.extend_from_slice(&oi.to_le_bytes());
+            g_raw.extend_from_slice(&u64::MAX.to_le_bytes());
+        }
+        let global = GlobalScriptObjects::parse(&g_raw).unwrap();
+
+        // Build UE 5.3 ZenPackage header (52-byte summary)
+        let names = encode_name_batch(&["/Game/Characters/Marceline/character_marceline", "character_marceline"]);
+        let imp_off = SUMMARY_UE53_SIZE + names.len();
+        let exp_off = imp_off + 8; // 1 import
+        let bundle_off = exp_off + EXPORT_ENTRY_SIZE; // 1 export
+        let header_size = bundle_off;
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u32.to_le_bytes()); // bHasVersioningInfo = 0
+        buf.extend_from_slice(&(header_size as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // package name index 0 (Package type)
+        buf.extend_from_slice(&0u32.to_le_bytes()); // number
+        buf.extend_from_slice(&0u32.to_le_bytes()); // packageFlags
+        buf.extend_from_slice(&(header_size as u32).to_le_bytes()); // cookedHeaderSize
+        buf.extend_from_slice(&(imp_off as i32).to_le_bytes()); // importedPublicExportHashesOffset
+        buf.extend_from_slice(&(imp_off as i32).to_le_bytes()); // importMapOffset
+        buf.extend_from_slice(&(exp_off as i32).to_le_bytes()); // exportMapOffset
+        buf.extend_from_slice(&(bundle_off as i32).to_le_bytes()); // exportBundleEntriesOffset
+        buf.extend_from_slice(&(bundle_off as i32).to_le_bytes()); // depBundleHeadersOffset (UE 5.3)
+        buf.extend_from_slice(&(bundle_off as i32).to_le_bytes()); // depBundleEntriesOffset
+        buf.extend_from_slice(&(bundle_off as i32).to_le_bytes()); // importedPackageNamesOffset
+        assert_eq!(buf.len(), SUMMARY_UE53_SIZE);
+
+        buf.extend_from_slice(&names);
+        buf.extend_from_slice(&cls_id.0.to_le_bytes()); // 1 import
+
+        // 1 export (72 bytes)
+        buf.extend_from_slice(&(header_size as u64).to_le_bytes()); // cookedSerialOffset
+        buf.extend_from_slice(&64u64.to_le_bytes()); // cookedSerialSize
+        buf.extend_from_slice(&1u32.to_le_bytes()); // objectName = "character_marceline"
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&PackageObjectIndex::NULL.0.to_le_bytes()); // outer = NULL (top-level)
+        buf.extend_from_slice(&cls_id.0.to_le_bytes()); // class = CharacterData
+        buf.extend_from_slice(&PackageObjectIndex::NULL.0.to_le_bytes()); // super
+        buf.extend_from_slice(&PackageObjectIndex::NULL.0.to_le_bytes()); // template
+        buf.extend_from_slice(&0u64.to_le_bytes()); // publicExportHash
+        buf.extend_from_slice(&0u32.to_le_bytes()); // objectFlags
+        buf.push(0); // filterFlags
+        buf.extend_from_slice(&[0u8; 3]);
+        assert_eq!(buf.len(), header_size);
+
+        let hdr = ZenPackageHeader::parse(&buf).unwrap();
+        assert_eq!(hdr.summary_version, ZenSummaryVersion::Ue53Plus);
+        assert_eq!(hdr.package_name(Some(&global)).as_deref(), Some("/Game/Characters/Marceline/character_marceline"));
+        let exps = hdr.resolved_exports(Some(&global));
+        assert_eq!(exps.len(), 1);
+        assert_eq!(exps[0].name, "character_marceline");
+        assert_eq!(exps[0].class_path, "/Script/MultiVersus.CharacterData");
+        assert!(exps[0].is_top_level);
+    }
+}

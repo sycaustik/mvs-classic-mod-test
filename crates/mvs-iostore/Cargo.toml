@@ -1,0 +1,17 @@
+[package]
+name = "mvs-iostore"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes.workspace = true
+base64.workspace = true
+flate2.workspace = true
+indexmap.workspace = true
+libloading.workspace = true
+lz4_flex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
