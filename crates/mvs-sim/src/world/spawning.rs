@@ -1752,11 +1752,10 @@ pub fn after_spawned_actor(w: &mut World, f: FighterId, a: ActorRef) {
     if !matches!(a, ActorRef::Item(_)) {
         elem::enlarge_spawned(w, f, a);
     }
-    if matches!(a, ActorRef::Projectile(_) | ActorRef::Item(_)) {
-        let reg: &'static crate::registry::Registry = w.registry;
-        if let Some(h) = reg.chars.get(w.names.str(w.fighter(f).ch)).and_then(|c| c.after_spawned_actor) {
-            h(w, f, a);
-        }
+    if matches!(a, ActorRef::Projectile(_) | ActorRef::Item(_))
+        && let Some(h) = w.fighter(f).hooks.char.after_spawned_actor
+    {
+        h(w, f, a);
     }
     let arg = BuffSignalArg { actor: Some(a), ..BuffSignalArg::default() };
     crate::combat::buffs::buff_signal(w, f, BuffSignal::AfterSpawnedActor, arg);

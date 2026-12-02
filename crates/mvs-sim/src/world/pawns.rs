@@ -181,7 +181,9 @@ fn born_pawn(
         panic!("{fn_name}: the id {id} is still in use");
     }
     w.pawn_seq = Some(seq + 1);
-    let hooks = Hooks::bind(w.registry, &key, fn_name).unwrap_or_else(|e| panic!("{fn_name}: {e:?}"));
+    let custom = w.data.chars.get(&key).and_then(|c| c.custom.clone());
+    let hooks =
+        Hooks::bind_data(w.registry, &key, custom.as_ref(), fn_name).unwrap_or_else(|e| panic!("{fn_name}: {e:?}"));
     let seed = crate::math::dbl::to_int32(
         f64::from(id) * 104_729.0 + f64::from(seq) * 7919.0 + f64::from(w.flow.tick) * 31337.0,
     );

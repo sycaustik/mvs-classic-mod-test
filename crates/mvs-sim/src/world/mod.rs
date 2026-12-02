@@ -397,10 +397,10 @@ impl World {
         for (i, p) in setup.players.iter().enumerate() {
             let key = p.character.as_deref().unwrap_or(DEFAULT_CHARACTER);
             let asset = || format!("MatchSetup.players[{i}].character");
-            if !data.chars.contains_key(key) {
+            let Some(cd) = data.chars.get(key) else {
                 return Err(BindError { family: "character data", name: key.to_owned(), asset: asset() });
-            }
-            let hooks = Hooks::bind(registry, key, &asset())?;
+            };
+            let hooks = Hooks::bind_data(registry, key, cd.custom.as_ref(), &asset())?;
             keys.push((names.intern(key), hooks));
         }
         let mut samplers = IndexMap::with_capacity(data.chars.len());

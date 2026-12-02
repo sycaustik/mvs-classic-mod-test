@@ -137,8 +137,7 @@ fn hide_player(w: &mut World, f: FighterId, b: BuffRef) {
     }
     *hidden = true;
     *occ = true;
-    let reg: &'static Registry = w.registry;
-    if let Some(h) = reg.chars.get(w.names.str(w.fighter(f).ch)).and_then(|c| c.occluded_event) {
+    if let Some(h) = w.fighter(f).hooks.char.occluded_event {
         h(w, f);
     }
 }
@@ -184,8 +183,7 @@ fn occlusion_end(w: &mut World, f: FighterId, b: BuffRef) {
         *hidden = false;
         *occ = false;
     }
-    let reg: &'static Registry = w.registry;
-    if let Some(h) = reg.chars.get(w.names.str(w.fighter(f).ch)).and_then(|c| c.not_occluded_event) {
+    if let Some(h) = w.fighter(f).hooks.char.not_occluded_event {
         h(w, f);
     }
 }
@@ -456,10 +454,9 @@ fn passive_on(w: &mut World, f: FighterId, b: BuffRef, s: BuffSignal, a: &BuffSi
     if !matches!(buff(w, b).map(|x| &x.ext), Some(BuffExt::PassiveApply { active: true })) || !is_batman(w, f) {
         return false;
     }
-    let reg: &'static Registry = w.registry;
-    let h = reg.chars.get(w.names.str(w.fighter(f).ch));
-    let occ = h.and_then(|h| h.is_occluded).is_some_and(|g| g(w, f));
-    let speed = h.and_then(|h| h.get_speed).is_some_and(|g| g(w, f));
+    let h = w.fighter(f).hooks.char;
+    let occ = h.is_occluded.is_some_and(|g| g(w, f));
+    let speed = h.get_speed.is_some_and(|g| g(w, f));
     if occ || speed {
         let n = inst_view(w, b).num("WeakenedStacksPerHit").unwrap_or(0.0);
         spawn_buff(w, victim, WEAKENED, 0.0, Some(crate::math::to_int32(n)), Some(f), true, None);

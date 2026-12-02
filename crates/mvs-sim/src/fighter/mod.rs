@@ -182,6 +182,26 @@ impl Hooks {
     pub fn bind(r: &'static Registry, key: &str, asset: &str) -> Result<Hooks, BindError> {
         Ok(Hooks { char: r.chars.resolve(key, asset)?, pickup: r.pickups.get(key) })
     }
+
+    /// The hooks of character `key`, honoring optional `custom` delegation metadata for custom or backported fighters
+    /// not yet registered in `r.chars`: resolves `key` first, then `custom.base_hooks` if set, else [`NO_HOOKS`].
+    pub fn bind_data(
+        r: &'static Registry,
+        key: &str,
+        custom: Option<&mvs_data::CustomCharMeta>,
+        asset: &str,
+    ) -> Result<Hooks, BindError> {
+        if let Some(ch) = r.chars.get(key) {
+            return Ok(Hooks { char: ch, pickup: r.pickups.get(key) });
+        }
+        if let Some(meta) = custom {
+            return match meta.base_hooks.as_deref() {
+                Some(base) => Ok(Hooks { char: r.chars.resolve(base, asset)?, pickup: r.pickups.get(base) }),
+                None => Ok(Hooks { char: &NO_HOOKS, pickup: None }),
+            };
+        }
+        Hooks::bind(r, key, asset)
+    }
 }
 
 impl StateHash for Hooks {
@@ -1131,4 +1151,38 @@ pub fn grapple_on(w: &mut World, f: FighterId) {
 /// `grappleOff`.
 pub fn grapple_off(w: &mut World, f: FighterId) {
     crate::combat::holds::remove_grapple(w, f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mvs_data::CustomCharMeta;
+
+    #[test]
+    fn bind_data_resolves_vanilla_and_custom_hooks() {
+        let reg = crate::registry::registry();
+
+        // Vanilla key resolves directly without custom metadata.
+        let shaggy = Hooks::bind_data(reg, "shaggy", None, "test").expect("vanilla shaggy");
+        assert!(std::ptr::eq(shaggy.char, reg.chars.get("shaggy").unwrap()));
+
+        // Unknown key without custom metadata still errors.
+        assert!(Hooks::bind_data(reg, "marceline_test", None, "test").is_err());
+
+        // Custom key with no base_hooks falls back to NO_HOOKS.
+        let generic_meta = CustomCharMeta::default();
+        let generic = Hooks::bind_data(reg, "marceline_test", Some(&generic_meta), "test").expect("generic custom");
+        assert!(std::ptr::eq(generic.char, &*NO_HOOKS));
+        assert!(generic.pickup.is_none());
+
+        // Custom key delegating to a vanilla base_hooks reuses its CharHooks and pickup entry.
+        let delegated_meta = CustomCharMeta { base_hooks: Some("shaggy".into()), ..CustomCharMeta::default() };
+        let delegated =
+            Hooks::bind_data(reg, "custom_shaggy_clone", Some(&delegated_meta), "test").expect("delegated custom");
+        assert!(std::ptr::eq(delegated.char, reg.chars.get("shaggy").unwrap()));
+
+        // Invalid base_hooks still reports a bind error.
+        let bad_meta = CustomCharMeta { base_hooks: Some("nonexistent_char".into()), ..CustomCharMeta::default() };
+        assert!(Hooks::bind_data(reg, "bad_custom", Some(&bad_meta), "test").is_err());
+    }
 }
