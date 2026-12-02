@@ -59,3 +59,18 @@ Remove the custom character layer cleanly without touching the base store:
 ```sh
 mvs-import chars clear --store /path/to/store
 ```
+
+## Inspecting a 2024–2025 UE5 Relaunch install (`mvs-import inspect-relaunch`)
+
+To inspect container versions, compression codecs, character folders, and Zen Package export classes from your own
+local 2024–2025 MultiVersus installation (keys and Oodle libraries are always read locally and never bundled):
+
+```sh
+mvs-import inspect-relaunch "C:\Program Files (x86)\Steam\steamapps\common\MultiVersus"
+mvs-import inspect-relaunch "C:\Program Files (x86)\Steam\steamapps\common\MultiVersus" --filter marceline --classes
+```
+
+If your relaunch containers are AES-encrypted, pass `--aes-key <0x...|base64>` (or set `MVS_RELAUNCH_AES_KEY`). If
+blocks use Oodle, `inspect-relaunch` automatically searches your install folder for `oo2core_*_win64.dll`, or you can
+pass `--oodle <path>`.
+
