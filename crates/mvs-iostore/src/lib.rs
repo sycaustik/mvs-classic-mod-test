@@ -1,10 +1,13 @@
 //! UE5 IoStore (`.utoc` / `.ucas` + `global.utoc`), Zen Package header, and `.usmap` schema reader for inspecting
 //! and backporting 2024–2025 MultiVersus relaunch assets from the player's own local copy.
 
+pub mod assets;
 pub mod compress;
 pub mod container;
 pub mod crypto;
+pub mod exekey;
 pub mod global;
+pub mod props;
 pub mod toc;
 pub mod usmap;
 pub mod zen;
@@ -17,7 +20,9 @@ use serde::Serialize;
 pub use compress::{CompressionMethod, OodleLib};
 pub use container::{IoStoreContainer, IoStoreSet, normalize_virtual_path};
 pub use crypto::AesKey;
+pub use exekey::{ExeKeyScanReport, find_key_in_exe, find_shipping_exe_near};
 pub use global::{GlobalScriptObjects, MappedName, NameBatch, PackageObjectIndex};
+pub use props::{DecodedObject, PropContext, UeValue};
 pub use toc::{ChunkId, ChunkType, Toc, TocHeader};
 pub use usmap::{UnversionedHeader, Usmap, UsmapPropType, UsmapProperty, UsmapStruct};
 pub use zen::{ZenExportInfo, ZenPackageHeader, ZenSummaryVersion};
@@ -63,6 +68,7 @@ pub struct ContainerSummary {
 pub struct PackageSummary {
     pub path: String,
     pub summary_version: String,
+    pub unversioned: bool,
     pub top_level_exports: Vec<(String, String)>,
 }
 
@@ -72,6 +78,8 @@ pub struct PackageSummary {
 pub struct RelaunchInspection {
     pub paks_dir: PathBuf,
     pub oodle_path: Option<PathBuf>,
+    pub oodle_backend: String,
+    pub aes_key_source: Option<String>,
     pub has_global_utoc: bool,
     pub global_script_objects: Option<usize>,
     pub usmap_structs: Option<usize>,
@@ -87,6 +95,8 @@ pub struct RelaunchInspection {
 #[derive(Clone, Debug, Default)]
 pub struct InspectOptions {
     pub aes_key: Option<AesKey>,
+    /// Optional explicit path to `*-Win64-Shipping.exe` for local AES key auto-detection.
+    pub exe_path: Option<PathBuf>,
     pub oodle_path: Option<PathBuf>,
     pub usmap_path: Option<PathBuf>,
     /// Case-insensitive substring filter applied to indexed virtual paths (e.g. `"marceline"` or `"c031"`).
@@ -136,6 +146,10 @@ pub fn inspect_relaunch_dir(root: &Path, opts: &InspectOptions) -> Result<Relaun
         },
         None => None,
     };
+    let oodle_backend = match &oodle {
+        Some(lib) => format!("dll ({})", lib.path().display()),
+        None => "built-in (oozextract)".into(),
+    };
 
     let usmap_structs = match &opts.usmap_path {
         Some(p) => match Usmap::open(p, oodle.as_deref()) {
@@ -148,7 +162,40 @@ pub fn inspect_relaunch_dir(root: &Path, opts: &InspectOptions) -> Result<Relaun
         None => None,
     };
 
-    let set = IoStoreSet::open_dir(&paks_dir, opts.aes_key.clone(), oodle)?;
+    let mut aes_key_source = opts.aes_key.as_ref().map(|_| "user-supplied".to_owned());
+    let mut set = IoStoreSet::open_dir(&paks_dir, opts.aes_key.clone(), oodle.clone())?;
+
+    // If any container is AES-locked and no explicit key was supplied, attempt local key recovery from the player's
+    // own shipping exe beside the paks folder.
+    if opts.aes_key.is_none()
+        && let Some(enc_idx) = set.containers.iter().find_map(|c| c.toc.encrypted_directory_index.as_deref())
+    {
+        let exe_path = opts.exe_path.clone().or_else(|| find_shipping_exe_near(&paks_dir));
+        if let Some(exe) = exe_path {
+            let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("exe").to_owned();
+            match find_key_in_exe(&exe, enc_idx) {
+                Ok(rep) => {
+                    if let Some(key) = rep.key {
+                        let strat = rep.strategy.unwrap_or("unknown");
+                        aes_key_source = Some(format!(
+                            "auto from {exe_name} ({strat}, {} tested in {}ms)",
+                            rep.candidates_tested, rep.elapsed_ms
+                        ));
+                        set = IoStoreSet::open_dir(&paks_dir, Some(key), oodle)?;
+                    } else {
+                        aes_key_source = Some(format!(
+                            "not found in {exe_name} ({} candidates tested in {}ms)",
+                            rep.candidates_tested, rep.elapsed_ms
+                        ));
+                    }
+                }
+                Err(e) => {
+                    warnings.push(format!("auto AES key scan of {} failed: {e}", exe.display()));
+                }
+            }
+        }
+    }
+
     let mut containers = Vec::new();
     let push_summary = |c: &IoStoreContainer, out: &mut Vec<ContainerSummary>| {
         out.push(ContainerSummary {
@@ -205,44 +252,71 @@ pub fn inspect_relaunch_dir(root: &Path, opts: &InspectOptions) -> Result<Relaun
 
     let mut matched_packages = Vec::new();
     let mut class_counts: IndexMap<String, usize> = IndexMap::new();
-    if opts.inspect_classes {
-        for p in &matched_paths {
-            let low = p.to_ascii_lowercase();
-            if !low.ends_with(".uasset") && !low.ends_with(".umap") {
-                continue;
+    let probe_paths: Vec<String> = if opts.inspect_classes {
+        matched_paths.clone()
+    } else if !matched_paths.is_empty() {
+        // Probe up to 3 representative `.uasset` files (preferring Marceline or character data assets) so a single
+        // inspection pass verifies Oodle decompression, Zen header version, and unversioned property status.
+        let mut picks = Vec::new();
+        for pred in [
+            |low: &str| low.ends_with(".uasset") && low.contains("marceline"),
+            |low: &str| low.ends_with(".uasset") && low.contains("/characters/") && low.contains("character_"),
+            |low: &str| low.ends_with(".uasset"),
+        ] {
+            for p in &matched_paths {
+                if picks.len() >= 3 {
+                    break;
+                }
+                let low = p.to_ascii_lowercase();
+                if pred(&low) && !picks.contains(p) {
+                    picks.push(p.clone());
+                }
             }
-            match set.read_path(p) {
-                Ok(bytes) => match ZenPackageHeader::parse(&bytes) {
-                    Ok(hdr) => {
-                        let exps: Vec<(String, String)> = hdr
-                            .resolved_exports(global_script.as_ref())
-                            .into_iter()
-                            .filter(|e| e.is_top_level)
-                            .map(|e| {
-                                *class_counts.entry(e.class_path.clone()).or_default() += 1;
-                                (e.name, e.class_path)
-                            })
-                            .collect();
-                        let sv = match hdr.summary_version {
-                            ZenSummaryVersion::Ue50To52 => "UE5.0-5.2",
-                            ZenSummaryVersion::Ue53Plus => "UE5.3+",
-                        };
-                        matched_packages.push(PackageSummary {
-                            path: p.clone(),
-                            summary_version: sv.into(),
-                            top_level_exports: exps,
-                        });
-                    }
-                    Err(e) => warnings.push(format!("{p}: ZenPackage parse error: {e}")),
-                },
-                Err(e) => warnings.push(format!("{p}: chunk read error: {e}")),
-            }
+        }
+        picks
+    } else {
+        Vec::new()
+    };
+
+    for p in &probe_paths {
+        let low = p.to_ascii_lowercase();
+        if !low.ends_with(".uasset") && !low.ends_with(".umap") {
+            continue;
+        }
+        match set.read_path(p) {
+            Ok(bytes) => match ZenPackageHeader::parse(&bytes) {
+                Ok(hdr) => {
+                    let exps: Vec<(String, String)> = hdr
+                        .resolved_exports(global_script.as_ref())
+                        .into_iter()
+                        .filter(|e| e.is_top_level)
+                        .map(|e| {
+                            *class_counts.entry(e.class_path.clone()).or_default() += 1;
+                            (e.name, e.class_path)
+                        })
+                        .collect();
+                    let sv = match hdr.summary_version {
+                        ZenSummaryVersion::Ue50To52 => "UE5.0-5.2",
+                        ZenSummaryVersion::Ue53Plus => "UE5.3+",
+                    };
+                    matched_packages.push(PackageSummary {
+                        path: p.clone(),
+                        summary_version: sv.into(),
+                        unversioned: hdr.is_unversioned(),
+                        top_level_exports: exps,
+                    });
+                }
+                Err(e) => warnings.push(format!("{p}: ZenPackage parse error: {e}")),
+            },
+            Err(e) => warnings.push(format!("{p}: chunk read error: {e}")),
         }
     }
 
     Ok(RelaunchInspection {
         paks_dir,
         oodle_path,
+        oodle_backend,
+        aes_key_source,
         has_global_utoc: set.global.is_some(),
         global_script_objects: global_script.as_ref().map(|g| g.entries.len()),
         usmap_structs,

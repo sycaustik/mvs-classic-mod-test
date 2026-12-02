@@ -156,6 +156,8 @@ pub struct Toc {
     pub files: Vec<(String, u32)>,
     /// True when the directory index was encrypted and no valid key was supplied to decrypt it.
     pub directory_index_locked: bool,
+    /// Raw encrypted `FIoDirectoryIndexResource` bytes captured when `directory_index_locked` is true.
+    pub encrypted_directory_index: Option<Vec<u8>>,
 }
 
 impl Toc {
@@ -303,6 +305,7 @@ impl Toc {
         let mut mount_point = None;
         let mut files = Vec::new();
         let mut directory_index_locked = false;
+        let mut encrypted_directory_index = None;
         if header.is_indexed() && directory_index_size > 0 {
             let mut dir_buf = r.take(directory_index_size as usize)?.to_vec();
             if header.is_encrypted() {
@@ -318,6 +321,7 @@ impl Toc {
                     files = parsed;
                 } else {
                     directory_index_locked = true;
+                    encrypted_directory_index = Some(dir_buf);
                 }
             } else {
                 let (mp, parsed) = parse_directory_index(&dir_buf)?;
@@ -337,6 +341,7 @@ impl Toc {
             mount_point,
             files,
             directory_index_locked,
+            encrypted_directory_index,
         })
     }
 
@@ -353,6 +358,11 @@ impl Toc {
         let name = self.compression_method_names.get(i).map_or("?", String::as_str);
         Ok((m, name))
     }
+}
+
+/// Returns true if decrypted bytes parse as a valid UE5 `FIoDirectoryIndexResource`.
+pub fn verify_directory_index(buf: &[u8]) -> bool {
+    looks_like_directory_index(buf) && parse_directory_index(buf).is_ok()
 }
 
 struct DirEntry {
@@ -481,12 +491,24 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    pub(crate) fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     pub(crate) fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
 
+    pub(crate) fn i8(&mut self) -> Result<i8> {
+        Ok(self.u8()? as i8)
+    }
+
     pub(crate) fn u16(&mut self) -> Result<u16> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
+    pub(crate) fn i16(&mut self) -> Result<i16> {
+        Ok(i16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
 
     pub(crate) fn i32(&mut self) -> Result<i32> {
@@ -503,6 +525,22 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn i64(&mut self) -> Result<i64> {
         Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    pub(crate) fn f32(&mut self) -> Result<f32> {
+        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    pub(crate) fn f64(&mut self) -> Result<f64> {
+        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    pub(crate) fn bool_u8(&mut self) -> Result<bool> {
+        Ok(self.u8()? != 0)
+    }
+
+    pub(crate) fn bool_u32(&mut self) -> Result<bool> {
+        Ok(self.u32()? != 0)
     }
 
     pub(crate) fn fstring(&mut self) -> Result<String> {

@@ -29,6 +29,11 @@ pub enum ZenSummaryVersion {
     Ue53Plus,
 }
 
+/// `EPackageFlags::PKG_UnversionedProperties`.
+pub const PKG_UNVERSIONED_PROPERTIES: u32 = 0x0000_2000;
+/// `EObjectFlags::RF_ClassDefaultObject`.
+pub const RF_CLASS_DEFAULT_OBJECT: u32 = 0x0000_0010;
+
 /// Parsed UE5 Zen Package header.
 #[derive(Clone, Debug)]
 pub struct ZenPackageHeader {
@@ -39,8 +44,11 @@ pub struct ZenPackageHeader {
     pub package_flags: u32,
     pub cooked_header_size: u32,
     pub names: NameBatch,
+    pub imported_public_export_hashes: Vec<u64>,
     pub imports: Vec<PackageObjectIndex>,
     pub exports: Vec<ExportMapEntry>,
+    /// UE 5.3+ `ImportedPackageNames` table (package paths referenced by `PackageImport` entries).
+    pub imported_package_names: Vec<String>,
 }
 
 /// Resolved top-level export metadata from a Zen Package.
@@ -78,7 +86,7 @@ impl ZenPackageHeader {
 
         // Auto-detect UE 5.3+ (52 bytes: dep headers, dep entries, imported package names at 40..52) vs UE 5.0-5.2
         // (44 bytes: GraphDataOffset at 40..44).
-        let (summary_version, after_summary) = if data.len() >= SUMMARY_UE53_SIZE {
+        let (summary_version, after_summary, imported_pkg_names_off) = if data.len() >= SUMMARY_UE53_SIZE {
             let dep_hdr = i32::from_le_bytes(data[40..44].try_into().unwrap());
             let dep_ent = i32::from_le_bytes(data[44..48].try_into().unwrap());
             let imp_pkg = i32::from_le_bytes(data[48..52].try_into().unwrap());
@@ -86,12 +94,12 @@ impl ZenPackageHeader {
             let looks_53 =
                 dep_hdr >= export_bundle_entries_offset && dep_hdr <= dep_ent && dep_ent <= imp_pkg && imp_pkg <= hs;
             if looks_53 {
-                (ZenSummaryVersion::Ue53Plus, SUMMARY_UE53_SIZE)
+                (ZenSummaryVersion::Ue53Plus, SUMMARY_UE53_SIZE, Some(imp_pkg as usize))
             } else {
-                (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE)
+                (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE, None)
             }
         } else {
-            (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE)
+            (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE, None)
         };
 
         let mut pos = after_summary;
@@ -120,6 +128,12 @@ impl ZenPackageHeader {
             }
         })?;
 
+        // ImportedPublicExportHashes sit between imported_public_export_hashes_offset and import_map_offset.
+        let hash_start = usize::try_from(imported_public_export_hashes_offset).map_err(|_| {
+            IoStoreError::Format(format!(
+                "negative imported_public_export_hashes_offset {imported_public_export_hashes_offset}"
+            ))
+        })?;
         // ImportMap sits between import_map_offset and export_map_offset (8 bytes per FPackageObjectIndex).
         let imp_start = usize::try_from(import_map_offset)
             .map_err(|_| IoStoreError::Format(format!("negative import_map_offset {import_map_offset}")))?;
@@ -128,13 +142,19 @@ impl ZenPackageHeader {
         let bundle_start = usize::try_from(export_bundle_entries_offset).map_err(|_| {
             IoStoreError::Format(format!("negative export_bundle_entries_offset {export_bundle_entries_offset}"))
         })?;
-        let _ = imported_public_export_hashes_offset;
 
-        if imp_start > exp_start || exp_start > bundle_start || bundle_start > data.len() {
+        if hash_start > imp_start || imp_start > exp_start || exp_start > bundle_start || bundle_start > data.len() {
             return Err(IoStoreError::Format(format!(
-                "inconsistent ZenPackage table offsets: import={imp_start} export={exp_start} bundle={bundle_start} len={}",
+                "inconsistent ZenPackage table offsets: hash={hash_start} import={imp_start} export={exp_start} bundle={bundle_start} len={}",
                 data.len()
             )));
+        }
+
+        let mut hr = Reader::new(&data[hash_start..imp_start]);
+        let hash_count = (imp_start - hash_start) / 8;
+        let mut imported_public_export_hashes = Vec::with_capacity(hash_count);
+        for _ in 0..hash_count {
+            imported_public_export_hashes.push(hr.u64()?);
         }
 
         let mut ir = Reader::new(&data[imp_start..exp_start]);
@@ -173,6 +193,19 @@ impl ZenPackageHeader {
             });
         }
 
+        // UE 5.3+ stores ImportedPackageNames as an FNameBatchLoader or array of package names at the tail of the header.
+        let mut imported_package_names = Vec::new();
+        if let Some(off) = imported_pkg_names_off
+            && off < header_size as usize
+            && off >= bundle_start
+        {
+            let slice = &data[off..header_size as usize];
+            let mut pr = Reader::new(slice);
+            if let Ok(batch) = NameBatch::read(&mut pr) {
+                imported_package_names = batch.names;
+            }
+        }
+
         Ok(Self {
             summary_version,
             has_versioning_info: b_has_versioning != 0,
@@ -181,14 +214,103 @@ impl ZenPackageHeader {
             package_flags,
             cooked_header_size,
             names,
+            imported_public_export_hashes,
             imports,
             exports,
+            imported_package_names,
         })
+    }
+
+    /// True when the package uses UE5 unversioned property serialization (`PKG_UnversionedProperties`).
+    pub fn is_unversioned(&self) -> bool {
+        (self.package_flags & PKG_UNVERSIONED_PROPERTIES) != 0
     }
 
     /// Resolves the package's own name (e.g. `/Game/Panda_Main/Characters/C031/character_C031`).
     pub fn package_name(&self, global: Option<&GlobalScriptObjects>) -> Option<String> {
         self.package_name_raw.resolve(Some(&self.names), global.map(|g| &g.names))
+    }
+
+    /// Resolves an `FName` (`raw_index`, `number`) stored inside a Zen package export stream.
+    pub fn resolve_fname(&self, raw_index: u32, number: u32, global: Option<&GlobalScriptObjects>) -> Option<String> {
+        MappedName { raw_index, number }.resolve(Some(&self.names), global.map(|g| &g.names))
+    }
+
+    /// Returns the raw serialized byte slice for export `export_idx` within the package chunk `raw`.
+    ///
+    /// In UE5 cooked Zen packages `cooked_serial_offset` starts at `0` relative to `header_size`; if a writer stored
+    /// chunk-absolute offsets (`>= header_size`), those are handled transparently as well.
+    pub fn export_data_slice<'a>(&self, raw: &'a [u8], export_idx: usize) -> Result<&'a [u8]> {
+        let exp = self
+            .exports
+            .get(export_idx)
+            .ok_or_else(|| IoStoreError::NotFound(format!("ZenPackage export {export_idx} out of range")))?;
+        let base = self
+            .exports
+            .iter()
+            .map(|e| e.cooked_serial_offset)
+            .min()
+            .filter(|&m| m >= u64::from(self.header_size))
+            .map_or(self.header_size as usize, |_| 0);
+        let start = base
+            .checked_add(exp.cooked_serial_offset as usize)
+            .ok_or_else(|| IoStoreError::Format("export offset overflow".into()))?;
+        let end = start
+            .checked_add(exp.cooked_serial_size as usize)
+            .ok_or_else(|| IoStoreError::Format("export size overflow".into()))?;
+        raw.get(start..end).ok_or_else(|| {
+            IoStoreError::Format(format!("export {export_idx} slice {start}..{end} out of bounds (len {})", raw.len()))
+        })
+    }
+
+    /// Resolves a UE `FPackageIndex` (`0` = null, `> 0` = local export `idx-1`, `< 0` = import `-idx-1`) into an object
+    /// path string.
+    pub fn resolve_fpackage_index(&self, idx: i32, global: Option<&GlobalScriptObjects>) -> Option<String> {
+        if idx == 0 {
+            return None;
+        }
+        if idx > 0 {
+            let ei = (idx - 1) as usize;
+            return Some(self.export_object_path(ei, global));
+        }
+        let ii = (-idx - 1) as usize;
+        let poi = *self.imports.get(ii)?;
+        Some(self.resolve_index(poi, global))
+    }
+
+    /// Full object path of local export `ei` (e.g. `/Game/Foo/Bar.Bar` or `/Game/Foo/Bar.Outer:Inner`).
+    pub fn export_object_path(&self, ei: usize, global: Option<&GlobalScriptObjects>) -> String {
+        let gnames = global.map(|g| &g.names);
+        let mut parts = Vec::new();
+        let mut cur = ei;
+        for _ in 0..16 {
+            let Some(e) = self.exports.get(cur) else { break };
+            let name = e.object_name.resolve(Some(&self.names), gnames).unwrap_or_else(|| format!("export_{cur}"));
+            parts.push(name);
+            match e.outer_index.kind() {
+                ObjectIndexKind::Export(parent) if parent != cur => cur = parent,
+                _ => break,
+            }
+        }
+        parts.reverse();
+        let pkg = self.package_name(global).unwrap_or_default();
+        if parts.is_empty() {
+            return pkg;
+        }
+        let mut out = if pkg.is_empty() { parts[0].clone() } else { format!("{pkg}.{}", parts[0]) };
+        for seg in parts.iter().skip(1) {
+            out.push(':');
+            out.push_str(seg);
+        }
+        out
+    }
+
+    /// Short UE class/struct name of export `idx` (e.g. `"Texture2D"` from `"/Script/Engine.Texture2D"`), suitable for
+    /// `.usmap` schema lookup.
+    pub fn export_class_short_name(&self, idx: usize, global: Option<&GlobalScriptObjects>) -> String {
+        let Some(e) = self.exports.get(idx) else { return String::new() };
+        let full = self.resolve_index(e.class_index, global);
+        full.rsplit(['.', ':']).next().unwrap_or(&full).to_owned()
     }
 
     /// Lists all exports with resolved names and UE class paths (script imports via `global`, local exports via name).
@@ -225,7 +347,12 @@ impl ZenPackageHeader {
                 .map(|n| format!("Export({n})"))
                 .unwrap_or_else(|| format!("Export({ei})")),
             ObjectIndexKind::PackageImport { imported_package_index, imported_public_export_hash_index } => {
-                format!("PackageImport({imported_package_index}:{imported_public_export_hash_index})")
+                if let Some(pkg) = self.imported_package_names.get(imported_package_index as usize) {
+                    let asset = pkg.rsplit('/').next().unwrap_or(pkg);
+                    format!("{pkg}.{asset}")
+                } else {
+                    format!("PackageImport({imported_package_index}:{imported_public_export_hash_index})")
+                }
             }
         }
     }

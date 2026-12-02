@@ -1,6 +1,7 @@
-//! Block decompression for UE5 IoStore and `.usmap`: supports None, Zlib, Zstd, LZ4 natively and Oodle via dynamic
-//! runtime loading of the player's own `oo2core_*` shared library (never bundled or committed).
+//! Block decompression for UE5 IoStore and `.usmap`: supports None, Zlib, Zstd, LZ4, and Oodle natively (pure-Rust
+//! `oozextract`, with optional dynamic `oo2core_*` shared library fast-path when supplied by the player).
 
+use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,10 @@ use std::sync::Arc;
 use flate2::read::ZlibDecoder;
 
 use crate::{IoStoreError, Result};
+
+thread_local! {
+    static OODLE_EXTRACTOR: RefCell<oozextract::Extractor> = RefCell::new(oozextract::Extractor::new());
+}
 
 /// Compression methods recognized in `.utoc` method tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +97,11 @@ impl OodleLib {
     /// Searches common Unreal Engine install paths relative to `root` (game root or `Paks/` dir) for an Oodle library.
     pub fn find_near(root: &Path) -> Option<PathBuf> {
         let mut dirs = vec![root.to_path_buf()];
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            dirs.push(dir.to_path_buf());
+        }
         for ancestor in root.ancestors().take(5) {
             dirs.push(ancestor.to_path_buf());
             dirs.push(ancestor.join("MultiVersus/Binaries/Win64"));
@@ -201,13 +211,25 @@ pub fn decompress_block(
         CompressionMethod::Lz4 => lz4_flex::block::decompress(src, uncompressed_size)
             .map_err(|e| IoStoreError::Decompress(format!("lz4: {e}"))),
         CompressionMethod::Oodle => {
-            let Some(lib) = oodle else {
-                return Err(IoStoreError::Decompress(
-                    "Oodle block requires oo2core_*_win64.dll (pass --oodle <path> from your relaunch install)".into(),
-                ));
-            };
             let mut out = vec![0u8; uncompressed_size];
-            lib.decompress(src, &mut out)?;
+            if let Some(lib) = oodle {
+                lib.decompress(src, &mut out)?;
+                return Ok(out);
+            }
+            let got = OODLE_EXTRACTOR.with(|cell| {
+                let mut ex = cell.borrow_mut();
+                let res = ex.read_from_slice(src, &mut out);
+                if res.is_err() {
+                    *ex = oozextract::Extractor::new();
+                }
+                res
+            });
+            let got = got.map_err(|e| IoStoreError::Decompress(format!("oodle (oozextract): {e}")))?;
+            if got != uncompressed_size {
+                return Err(IoStoreError::Decompress(format!(
+                    "oodle (oozextract) decoded {got} bytes, expected {uncompressed_size}"
+                )));
+            }
             Ok(out)
         }
         CompressionMethod::Unknown => {
@@ -243,7 +265,15 @@ mod tests {
         let l4 = lz4_flex::block::compress(payload);
         assert_eq!(decompress_block(CompressionMethod::Lz4, "LZ4", &l4, payload.len(), None).unwrap(), payload);
 
-        // Oodle without library gives actionable error
-        assert!(decompress_block(CompressionMethod::Oodle, "Oodle", &[0u8; 4], 8, None).is_err());
+        // Oodle via pure-Rust oozextract (uncompressed Kraken block header 0x4C 0x06)
+        let mut oodle_raw = vec![0x4Cu8, 0x06];
+        oodle_raw.extend_from_slice(payload);
+        assert_eq!(
+            decompress_block(CompressionMethod::Oodle, "Oodle", &oodle_raw, payload.len(), None).unwrap(),
+            payload
+        );
+
+        // Invalid Oodle block still returns an error
+        assert!(decompress_block(CompressionMethod::Oodle, "Oodle", &[0x00u8; 4], 8, None).is_err());
     }
 }

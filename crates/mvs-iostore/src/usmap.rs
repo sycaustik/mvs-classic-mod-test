@@ -183,9 +183,9 @@ impl Usmap {
         Ok(Self { version, enums, structs, struct_lower })
     }
 
-    /// Looks up a struct by name (case-insensitive) and returns the flattened inherited property list (root super
-    /// struct first, then subclasses, matching UE5's `FUnversionedStructSchema` slot order).
-    pub fn flattened_properties(&self, struct_name: &str) -> Option<Vec<(UsmapProperty, u8)>> {
+    /// Looks up a struct by name (case-insensitive) and returns the full inherited slot table (root super struct
+    /// first, then subclasses) preserving `None` slots so index `i` matches UE5 `FUnversionedHeader` schema index `i`.
+    pub fn flattened_slots(&self, struct_name: &str) -> Option<Vec<Option<(UsmapProperty, u8)>>> {
         let mut chain = Vec::new();
         let mut cur = self.struct_lower.get(&struct_name.to_ascii_lowercase())?.as_str();
         for _ in 0..64 {
@@ -203,7 +203,6 @@ impl Usmap {
         let mut out = Vec::new();
         for st in chain {
             // Each struct contributes `st.prop_count` slots; properties may span `array_size` consecutive indices.
-            let base = out.len();
             let mut slots: Vec<Option<(UsmapProperty, u8)>> = vec![None; st.prop_count as usize];
             for p in &st.properties {
                 for dim in 0..p.array_size.max(1) {
@@ -213,12 +212,14 @@ impl Usmap {
                     }
                 }
             }
-            for s in slots.into_iter().flatten() {
-                out.push(s);
-            }
-            let _ = base;
+            out.extend(slots);
         }
         Some(out)
+    }
+
+    /// Convenience wrapper over [`Self::flattened_slots`] returning only populated properties.
+    pub fn flattened_properties(&self, struct_name: &str) -> Option<Vec<(UsmapProperty, u8)>> {
+        Some(self.flattened_slots(struct_name)?.into_iter().flatten().collect())
     }
 }
 

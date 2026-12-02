@@ -82,6 +82,8 @@ lewton = "=0.10.2"
 rtrb = "0.3"
 # the shader maps' LZ4 code blocks (mvs-uasset natives/frozen.rs)
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode"] }
+# pure-Rust Oodle Kraken/Mermaid/Selkie/Leviathan block decompression for UE5 IoStore (mvs-iostore)
+oozextract = "0.5.7"
 # No features here: each crate names the ones it uses.
 windows = "0.62.2"
 # the COM objects the port implements (`#[implement]` names this crate: mvs-audio's device notifications)
