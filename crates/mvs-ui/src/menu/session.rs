@@ -35,6 +35,8 @@ pub struct Session {
     /// (the port's own) The replays the program read for the Replays screen, what the screens ask of them, and the
     /// results screen's replay (`replays.rs`).
     pub replays: Box<super::replays::ReplaysState>,
+    /// (the port's own) The in-game Mods screen's state, pending commands and reopen flag (`mods.rs`).
+    pub mods: Box<super::mods::ModsState>,
     /// The stats file: the profile, the badges' counts, the arcade and
     /// tutorial records and the toasts.
     pub stats: mvs_settings::stats::StatsFile,

@@ -117,8 +117,10 @@ impl Controller for MainButton {
 // takes CUSTOM GAME's place: the browser's CREATE LOBBY makes a new lobby. The build's list has no such entry.
 const BROWSER_ID: &str = "customgames";
 const BROWSER_TEXT: &str = "32F116FE401FD7FA44F89C8092021B79"; // CUSTOM GAMES
-/// (the port's own) REPLAYS after THE LAB opens the Replays screen (`replays.rs`); the build has no replays.
+/// (the port's own) REPLAYS after CUSTOM GAMES opens the Replays screen (`replays.rs`); the build has no replays.
 const REPLAYS_ID: &str = "replays";
+/// (the port's own) MODS after REPLAYS opens the in-game Mods screen (`mods.rs`); the build has no mod manager.
+const MODS_ID: &str = "mods";
 const QUIT_TITLE: &str = "36924E7E411267B011CEF682C769F7D3"; // THANKS FOR PLAYING!
 const QUIT_LEFT: &str = "B44373DE4DAF3C90FA88BCB3086BC546"; // Quit To Desktop
 const QUIT_RIGHT: &str = "05C8AD994CF4B72D41E9D9B6FA5CC125"; // Back To Game
@@ -301,6 +303,8 @@ impl Homescreen {
         // fade in (the readiness above leaves the focus to it)
         if std::mem::take(&mut cx.view.session.replays.reopen) {
             crate::menu::replays::open(cx);
+        } else if std::mem::take(&mut cx.view.session.mods.reopen) {
+            crate::menu::mods::open(cx);
         }
         // @7328 UI_AccountLevel_XPBar.Init(0, 0, GUID): the level and XP literals (the backend's never came).
         // Deviation: the level and XP the profile shows (profile_rules::shown_level), so the two agree
@@ -440,6 +444,10 @@ impl Homescreen {
                 crate::menu::replays::open(cx);
                 cx.post("ui_menu_confirm");
             }
+            MODS_ID => {
+                crate::menu::mods::open(cx);
+                cx.post("ui_menu_confirm");
+            }
             "training" => {
                 self.run_transition_to_training(cx);
                 cx.post("ui_menu_global_select_lab");
@@ -507,11 +515,13 @@ impl Controller for Homescreen {
         let label = json!({ "CultureInvariantString": cx.view.game_text(BROWSER_TEXT) });
         let bp =
             json!({ P_LABEL: label, P_ICON: null, P_ID: BROWSER_ID, P_TOOLTIP: { "CultureInvariantString": null } });
-        // (the port's own) REPLAYS, after CUSTOM GAMES
+        // (the port's own) REPLAYS, after CUSTOM GAMES, then MODS
         let replays = json!({ "CultureInvariantString": custom_text::REPLAYS_BUTTON });
         let rp =
             json!({ P_LABEL: replays, P_ICON: null, P_ID: REPLAYS_ID, P_TOOLTIP: { "CultureInvariantString": null } });
-        // Deviation: the list is THE LAB, CUSTOM GAMES, REPLAYS, LOCAL PLAY; the build's ARCADE and TUTORIALS
+        let mods = json!({ "CultureInvariantString": custom_text::MODS_BUTTON });
+        let mp = json!({ P_LABEL: mods, P_ICON: null, P_ID: MODS_ID, P_TOOLTIP: { "CultureInvariantString": null } });
+        // Deviation: the list is THE LAB, CUSTOM GAMES, REPLAYS, MODS, LOCAL PLAY; the build's ARCADE and TUTORIALS
         // leave it (the PLAY screen still reaches both).
         cx.visit::<SectionBar, _>(bar, |b, cx| {
             let local = b.params_for_id("localplay").cloned();
@@ -520,8 +530,9 @@ impl Controller for Homescreen {
             }
             b.add_option(cx, bp, "training");
             b.add_option(cx, rp, BROWSER_ID);
+            b.add_option(cx, mp, REPLAYS_ID);
             if let Some(lp) = local {
-                b.add_option(cx, lp, REPLAYS_ID);
+                b.add_option(cx, lp, MODS_ID);
             }
         });
         self.update_badges(cx, bar);

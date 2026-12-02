@@ -37,6 +37,8 @@ pub type Banner = (Rgba, Rgba);
 pub const TEAL_BANNER: Banner = ([0.008, 0.05, 0.062, 1.0], [0.016, 0.1, 0.115, 1.0]);
 /// The Custom Games header: a navy blue under the top buttons' teal outlines.
 pub const NAVY_BANNER: Banner = ([0.02, 0.05, 0.16, 1.0], [0.04, 0.085, 0.24, 1.0]);
+/// The Mods header: a deep indigo distinct from Replays and Custom Games.
+pub const MODS_BANNER: Banner = ([0.036, 0.02, 0.11, 1.0], [0.072, 0.04, 0.185, 1.0]);
 /// The header's strip (WBP_MenuHeader's own, shown): its thickness.
 const STRIP_THICK: f64 = 14.0;
 /// The header's count: its size and its gap after the title.

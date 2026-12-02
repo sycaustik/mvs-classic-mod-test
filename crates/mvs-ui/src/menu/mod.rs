@@ -20,6 +20,7 @@ pub mod local_play_match;
 pub mod manager;
 pub mod map_tag;
 pub mod match_pause;
+pub mod mods;
 pub mod online;
 pub mod online_line;
 pub mod online_read;

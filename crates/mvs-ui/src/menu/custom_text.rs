@@ -1103,6 +1103,42 @@ pub fn gauntlet_level_effect(text: &str, level: u8) -> String {
     out.join(" ")
 }
 
+/// The in-game Mods screen (`menu/mods.rs`): the home screen's button, the page's title, controls, and status lines.
+pub const MODS_BUTTON: &str = "MODS";
+pub const MODS_TITLE: &str = "MODS";
+pub const MODS_ALL_ON: &str = "ALL MODS: ON";
+pub const MODS_ALL_OFF: &str = "ALL MODS: OFF";
+pub const MODS_ADD: &str = "ADD MOD";
+pub const MODS_OPEN_FOLDER: &str = "OPEN FOLDER";
+pub const MODS_ENABLE: &str = "ENABLE";
+pub const MODS_DISABLE: &str = "DISABLE";
+pub const MODS_MOVE_UP: &str = "MOVE UP";
+pub const MODS_MOVE_DOWN: &str = "MOVE DOWN";
+pub const MODS_APPLY: &str = "APPLY NOW";
+pub const MODS_CANCEL: &str = "CANCEL";
+pub const MODS_DISABLE_ALL: &str = "DISABLE ALL MODS";
+pub const MODS_ON: &str = "ON";
+pub const MODS_OFF: &str = "OFF";
+pub const MODS_NONE_PICKED: &str = "Pick a mod to see its details and files";
+pub const MODS_EMPTY: &str = "No mods installed";
+pub const MODS_NO_BETA: &str =
+    "Beta game folder not found: apply mods from the launcher or point content/local.json at your beta.";
+pub const MODS_CHANGES_HEADING: &str = "CHANGES";
+pub const MODS_PROBLEMS_HEADING: &str = "NOTES & PROBLEMS";
+pub const MODS_FILES_HEADING: &str = "ITS FILES";
+pub const MODS_FOLDER_HEADING: &str = "MODS FOLDER";
+
+/// The Mods header count beside the title.
+pub fn mods_count(total: usize, on: usize) -> String {
+    let unit = if total == 1 { "MOD" } else { "MODS" };
+    format!("{total} {unit} \u{00B7} {on} ON")
+}
+
+/// A mod row's priority and on/off label.
+pub fn mod_slot_label(index: usize, on: bool) -> String {
+    format!("#{}  {}", index + 1, if on { MODS_ON } else { MODS_OFF })
+}
+
 #[cfg(test)]
 mod gauntlet_words_tests {
     use super::gauntlet_level_effect as at;
