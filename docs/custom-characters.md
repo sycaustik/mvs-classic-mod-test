@@ -60,17 +60,28 @@ Remove the custom character layer cleanly without touching the base store:
 mvs-import chars clear --store /path/to/store
 ```
 
-## Inspecting a 2024–2025 UE5 Relaunch install (`mvs-import inspect-relaunch`)
+## Inspecting and converting a 2024–2025 UE5 Relaunch install
 
 To inspect container versions, compression codecs, character folders, and Zen Package export classes from your own
-local 2024–2025 MultiVersus installation (keys and Oodle libraries are always read locally and never bundled):
+local 2024–2025 MultiVersus installation (keys are never stored or bundled), run either `mvs-import inspect-relaunch`
+or `mvs --inspect-relaunch`:
 
 ```sh
-mvs-import inspect-relaunch "C:\Program Files (x86)\Steam\steamapps\common\MultiVersus"
+mvs --inspect-relaunch "C:\Program Files (x86)\Steam\steamapps\common\MultiVersus" --out scan.txt
 mvs-import inspect-relaunch "C:\Program Files (x86)\Steam\steamapps\common\MultiVersus" --filter marceline --classes
 ```
 
-If your relaunch containers are AES-encrypted, pass `--aes-key <0x...|base64>` (or set `MVS_RELAUNCH_AES_KEY`). If
-blocks use Oodle, `inspect-relaunch` automatically searches your install folder for `oo2core_*_win64.dll`, or you can
-pass `--oodle <path>`.
+When containers are AES-encrypted and no `--aes-key` / `--aes-key-file` / `MVS_RELAUNCH_AES_KEY` is given, the
+inspector scans your local `MultiVersus-Win64-Shipping.exe` beside the paks folder and cryptographically verifies any
+recovered key against the `.utoc` directory index. Oodle-compressed blocks are decoded out of the box with pure-Rust
+`oozextract` (or an optional player-supplied `--oodle <oo2core_path>`).
 
+The UE5 asset conversion pipeline (`mvs-iostore` + `mvs-import::relaunch`) decodes UE5 Zen Packages (unversioned
+`.usmap` and tagged properties, LWC double-precision transforms/bounds, and IoStore `.ubulk`/`.uptnl` bulk chunks) and
+converts:
+
+- `UTexture2D` / `UTextureCube` → MVS Classic `MVTX`
+- `USkeleton` → MVS Classic `skeleton` JSON
+- `USkeletalMesh` (including UE5 16-bit bone weights) → MVS Classic `MVM1`
+- `UMaterialInstanceConstant` → re-parented onto an Open Beta donor character `MVMT` from the player's own base store
+  (preserving D3D11 cel-shading, outlines, team colors, and hitflash with live preshader re-evaluation)
