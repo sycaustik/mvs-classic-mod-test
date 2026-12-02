@@ -97,6 +97,21 @@ pub enum DataError {
     NoStage(String),
 }
 
+/// Optional metadata carried only by custom or backported characters (absent for the beta's 23 fighters).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CustomCharMeta {
+    /// Vanilla roster key whose `mvs-sim` character hooks this fighter delegates to (`None`: generic `NO_HOOKS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_hooks: Option<String>,
+    /// Vanilla roster key whose `mvs-view` render rules this fighter delegates to (`None`: `CharRender::GENERIC`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_render: Option<String>,
+    /// Provenance tag (for example `"pak"` for a community mod or `"relaunch"` for a backported character).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
 /// One character key's data: `CharData` (its fighter data as `makeGameData` leaves it, the box index and
 /// frames, the definition), what `charDef` keeps beside the definition, its perk part and its skin audio (`None`
 /// for a data-only key).
@@ -111,6 +126,9 @@ pub struct CharData {
     pub def_extra: DefExtra,
     pub perks: Option<PerkTable>,
     pub skin_audio: Option<SkinAudio>,
+    /// Present only for custom or backported characters (`None` for the beta's own fighters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<CustomCharMeta>,
 }
 
 /// A stage's data, its manifest entry and the spawn areas the map's spawn area actors read.
@@ -269,6 +287,11 @@ pub fn shared<T: DeserializeOwned + Send + Sync + 'static>(
     let pack = store.kind(KIND)?;
     let size = pack.record(path).map_or(0, |r| r.size as usize);
     store.cached(&format!("{KIND}:{path}"), || entry::<T>(&pack, path), |_| size)
+}
+
+/// The store's gamedata Index, cached once per store ([`shared`]).
+pub fn index(store: &mvs_store::Store) -> Result<Arc<Index>, DataError> {
+    shared(store, path::INDEX)
 }
 
 /// A character key's data, the store's one copy ([`shared`]).
