@@ -13,7 +13,7 @@ use mvs_data::{Props, Value};
 
 use super::bag::{arr_of, at, str_of, truthy};
 use super::montages::{inner_of, montage_packages, sequence_packages};
-use crate::fighter_port::{FighterPort, asset_of, pkg_of};
+use crate::fighter_port::{FighterSpec, asset_of, pkg_of};
 use crate::kind::{Cx, KindError};
 use crate::kinds::gamedata::shape::{properties, short_name};
 
@@ -83,7 +83,7 @@ fn of_asset(cx: &Cx<'_>, path: &str, out: &mut Vec<SubMeshNotify>) -> Result<(),
 /// asset once; a montage's after its own, those of its slot tracks' sequences. A package the build lacks has none.
 pub fn sub_mesh_notifies(
     cx: &Cx<'_>,
-    port: &FighterPort,
+    port: &FighterSpec,
     skin_montages: &[String],
 ) -> Result<Vec<SubMeshNotify>, KindError> {
     let mut seen: HashSet<String> = HashSet::new();

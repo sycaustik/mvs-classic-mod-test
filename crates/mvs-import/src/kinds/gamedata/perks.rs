@@ -21,7 +21,7 @@ use super::shape::{
     EnumTable, cdo_path, class_defaults, defaults_or_properties, enums_named, fail, load_enum_table, properties,
     short_name,
 };
-use crate::fighter_port::{character_data, character_data_of};
+use crate::fighter_port::{character_data_in, character_data_of, custom_meta_in};
 use crate::kind::{Cx, KindError};
 use crate::objview::ObjView;
 
@@ -232,10 +232,14 @@ pub fn general(cx: &Cx<'_>) -> Result<Arc<PerkTable>, KindError> {
 /// their buffs spawn (PART_ACTORS) with the buffs those actors' passive buff managers name and what they reach.
 pub fn char_perks(cx: &Cx<'_>, key: &str) -> Result<PerkTable, KindError> {
     let set = perk_set(cx)?;
-    let Some(cd) = character_data_of(cx, character_data(key))? else {
+    let cd_pkg = character_data_in(cx, key);
+    let Some(cd) = character_data_of(cx, cd_pkg.as_deref())? else {
         return fail(format!("perks {key}: no CharacterData"));
     };
     let Some(Value::Str(ac)) = properties(&cd)?.get("AssociatedCharacter").cloned() else {
+        if custom_meta_in(cx, key).is_some() {
+            return Ok(PerkTable { perks: Map::new(), buffs: Map::new(), actors: None });
+        }
         return fail(format!("{}: no AssociatedCharacter", cd.path()));
     };
     let own = set.by_fighter.get(&ac).map_or(&[][..], Vec::as_slice);

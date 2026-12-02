@@ -31,7 +31,7 @@ use super::util::{
     AObj, Level, Props, Scope, arr, asset_name, cdo_of, class_inner, class_name, class_of, dig, fail, inner_at,
     inner_list, is_false, num, num_or, over_props, pkg_of, r6, rot6, short_of, str_of, tail, truthy, vec6,
 };
-use crate::fighter_port::CHARACTERS;
+use crate::fighter_port::roster_keys_in;
 use crate::json::Json;
 use crate::kind::KindError;
 
@@ -918,11 +918,11 @@ pub struct PreviewJob {
 /// data builds, by its SkinData name.
 pub fn preview_list(scope: &Scope<'_, '_>) -> Result<Vec<PreviewJob>, KindError> {
     let mut out = Vec::new();
-    for key in CHARACTERS {
-        let c = character_skins(scope, key)?;
-        out.push(PreviewJob { key: (*key).to_owned(), skin: String::new(), path: c.skin });
+    for key in roster_keys_in(scope.cx) {
+        let c = character_skins(scope, &key)?;
+        out.push(PreviewJob { key: key.clone(), skin: String::new(), path: c.skin });
         for s in c.further {
-            out.push(PreviewJob { key: (*key).to_owned(), skin: asset_name(&s).to_owned(), path: s });
+            out.push(PreviewJob { key: key.clone(), skin: asset_name(&s).to_owned(), path: s });
         }
     }
     Ok(out)

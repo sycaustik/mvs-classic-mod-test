@@ -12,7 +12,7 @@ use serde::Serialize;
 use super::shop::{Shop, read_shop};
 use super::tables::{GLOSSARY_TABLES, OFFLINE_MAPS, OFFLINE_MAPS_LOCAL, PROMOTIONS};
 use super::{INSTANCE, PANDA_MAIN, Refs, TEXTURE, base_name, material_class, pkg_name, pkg_of, rows, source, tail};
-use crate::fighter_port::{CHARACTER_DATA, CHARACTERS, fighter_port, port_default_skin};
+use crate::fighter_port::{CHARACTER_DATA, CHARACTERS, fighter_spec, port_default_skin};
 use crate::game::exported;
 use crate::json::Json;
 use crate::kind::{Cx, Item, Kind, KindError};
@@ -274,8 +274,8 @@ fn fighters<'a>(
     let tiers = mastery_tiers(cx, &chars.iter().map(|(_, cd)| cd.props()).collect::<Vec<_>>());
     for (key, cd) in chars {
         let c = cd.props();
-        let port = fighter_port(key).ok_or_else(|| KindError::Failed(format!("ui: no FIGHTER_PORT for {key}")))?;
-        let def = base_name(&port_default_skin(cx, key, port, Some(cd))?).to_lowercase();
+        let port = fighter_spec(cx, key).ok_or_else(|| KindError::Failed(format!("ui: no FIGHTER_PORT for {key}")))?;
+        let def = base_name(&port_default_skin(cx, key, &port, Some(cd))?).to_lowercase();
         let skin_refs = strings(cx, c, "Skins");
         let Some(s0) = skin_refs.iter().find(|r| base_name(pkg_of(r)).to_lowercase() == def) else {
             return failed(format!(
@@ -513,8 +513,45 @@ fn perks<'a>(
     Ok(())
 }
 
+/// Appends one fighter entry to `out.roster` from CharacterData object path `at`.
+fn push_roster_entry(
+    cx: &Cx<'_>,
+    refs: &mut Refs,
+    out: &mut MenuData,
+    at: &str,
+    fighter: Option<String>,
+) -> Result<(), KindError> {
+    let o = cx.object(at)?;
+    let c = o.props();
+    let portrait = need(cx, c, "CharacterSelectPortraitMaterial", at)?;
+    refs.set(pkg_name(&portrait), &portrait, material_class(&portrait));
+    // the Collection's data of every selectable fighter, the port's or not
+    let collections_portrait = collections_portrait(cx, refs, c)?;
+    let bg = match field(c, "BackgroundColor") {
+        Some(Value::Struct(p)) => {
+            Some(jobj([("R", jnum(p, "R")), ("G", jnum(p, "G")), ("B", jnum(p, "B")), ("A", jnum(p, "A"))]))
+        }
+        _ => None,
+    };
+    out.roster.push(jobj([
+        ("slug", jstr(cx, c, "Slug")),
+        ("bio", Some(Json::Str(source(field(c, "Bio"))))),
+        ("collectionsPortrait", collections_portrait.map(Json::Str)),
+        ("backgroundColor", bg),
+        ("displayName", Some(Json::Str(source(field(c, "DisplayName"))))),
+        ("portrait", Some(s(pkg_name(&portrait)))),
+        ("class", Some(s(tail(field(c, "Class"), "Support")))),
+        ("type", Some(s(tail(field(c, "Type"), "Horizontal")))),
+        ("difficulty", Some(s(tail(field(c, "Difficulty"), "Low")))),
+        ("property", Some(Json::Str(source(field(c, "Property"))))),
+        ("experimental", Some(Json::Bool(field(c, "IsExperimental").is_some_and(truthy)))),
+        ("fighter", Some(fighter.map_or(Json::Null, Json::Str))),
+    ]));
+    Ok(())
+}
+
 /// The character selector's grid: PGI_GlobalData FightersInCharacterSelect_HardCodedOrder through
-/// CharacterDataByFighter.
+/// CharacterDataByFighter, followed by any playable custom characters in [`Cx::extra_roster`] not already listed.
 fn roster(cx: &Cx<'_>, refs: &mut Refs, out: &mut MenuData) -> Result<(), KindError> {
     let pgi = cx.object(&cdo_path(PGI_GLOBAL_DATA))?;
     let gp = defaults_or_props(&pgi)?;
@@ -522,41 +559,43 @@ fn roster(cx: &Cx<'_>, refs: &mut Refs, out: &mut MenuData) -> Result<(), KindEr
         Some(Value::Map(m)) => m.iter().map(|(k, v)| (string(cx.cache, k), string(cx.cache, v))).collect(),
         _ => Vec::new(),
     };
+    let extra = cx.extra_roster();
+    let mut emitted_pkgs: Vec<String> = Vec::new();
     for f in strings(cx, &gp, "FightersInCharacterSelect_HardCodedOrder") {
         let Some(at) = by_fighter.iter().find(|(k, _)| k.as_deref() == Some(&f)).and_then(|(_, v)| v.clone()) else {
             return failed(format!("roster: no CharacterData for {f}"));
         };
-        let o = cx.object(&at)?;
-        let c = o.props();
-        let portrait = need(cx, c, "CharacterSelectPortraitMaterial", &at)?;
-        refs.set(pkg_name(&portrait), &portrait, material_class(&portrait));
         let pkg = pkg_of(&at).to_lowercase();
+        emitted_pkgs.push(pkg.clone());
         let fighter = CHARACTERS
             .iter()
             .find(|k| CHARACTER_DATA.iter().any(|(ck, p)| ck == *k && p.to_lowercase() == pkg))
-            .map(|k| Json::Str((*k).to_owned()));
-        // the Collection's data of every selectable fighter, the port's or not
-        let collections_portrait = collections_portrait(cx, refs, c)?;
-        let bg = match field(c, "BackgroundColor") {
-            Some(Value::Struct(p)) => {
-                Some(jobj([("R", jnum(p, "R")), ("G", jnum(p, "G")), ("B", jnum(p, "B")), ("A", jnum(p, "A"))]))
-            }
-            _ => None,
-        };
-        out.roster.push(jobj([
-            ("slug", jstr(cx, c, "Slug")),
-            ("bio", Some(Json::Str(source(field(c, "Bio"))))),
-            ("collectionsPortrait", collections_portrait.map(Json::Str)),
-            ("backgroundColor", bg),
-            ("displayName", Some(Json::Str(source(field(c, "DisplayName"))))),
-            ("portrait", Some(s(pkg_name(&portrait)))),
-            ("class", Some(s(tail(field(c, "Class"), "Support")))),
-            ("type", Some(s(tail(field(c, "Type"), "Horizontal")))),
-            ("difficulty", Some(s(tail(field(c, "Difficulty"), "Low")))),
-            ("property", Some(Json::Str(source(field(c, "Property"))))),
-            ("experimental", Some(Json::Bool(field(c, "IsExperimental").is_some_and(truthy)))),
-            ("fighter", Some(fighter.unwrap_or(Json::Null))),
-        ]));
+            .map(|k| (*k).to_owned())
+            .or_else(|| {
+                extra
+                    .fighters
+                    .iter()
+                    .find(|ef| {
+                        ef.playable
+                            && ef
+                                .character_data
+                                .as_deref()
+                                .or(ef.spec.character_data.as_deref())
+                                .is_some_and(|p| p.to_lowercase() == pkg)
+                    })
+                    .map(|ef| ef.key.clone())
+            });
+        push_roster_entry(cx, refs, out, &at, fighter)?;
+    }
+    for ef in &extra.fighters {
+        if !ef.playable {
+            continue;
+        }
+        let Some(cd_pkg) = ef.character_data.as_deref().or(ef.spec.character_data.as_deref()) else { continue };
+        if emitted_pkgs.iter().any(|p| *p == cd_pkg.to_lowercase()) {
+            continue;
+        }
+        push_roster_entry(cx, refs, out, &exported(cd_pkg), Some(ef.key.clone()))?;
     }
     Ok(())
 }

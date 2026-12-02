@@ -10,7 +10,7 @@ use mvs_data::tables::{SkinAudio, SkinAudioSkin};
 use super::fighter::skin::override_events;
 use super::shape::{fail, properties, short_name};
 use super::vo_rows::vo_rows;
-use crate::fighter_port::{asset_of, character_data, character_data_of, fighter_port, pkg_of, port_default_skin};
+use crate::fighter_port::{asset_of, character_data_in, character_data_of, fighter_spec, pkg_of, port_default_skin};
 use crate::kind::{Cx, KindError};
 
 fn str_or_empty(v: Option<&Value>) -> String {
@@ -25,9 +25,12 @@ fn str_or_empty(v: Option<&Value>) -> String {
 /// IsDefaultSkin (GetDefaultSkin @465: the build's default, Iron Giant's C017_S01, not the port's S00), PF_Skin_Manager's
 /// Replace source. Event names lower case, as the posts name them.
 pub fn skin_audio(cx: &Cx<'_>, key: &str) -> Result<SkinAudio, KindError> {
-    let Some(port) = fighter_port(key) else { return fail(format!("skin audio {key}: no entry in the port table")) };
-    let Some(cd) = character_data_of(cx, character_data(key))? else { return fail(format!("{key}: no CharacterData")) };
-    let def = port_default_skin(cx, key, port, Some(&cd))?;
+    let Some(port) = fighter_spec(cx, key) else {
+        return fail(format!("skin audio {key}: no entry in the port table"));
+    };
+    let cd_pkg = character_data_in(cx, key);
+    let Some(cd) = character_data_of(cx, cd_pkg.as_deref())? else { return fail(format!("{key}: no CharacterData")) };
+    let def = port_default_skin(cx, key, &port, Some(&cd))?;
     let port_table = match properties(&cx.object(&asset_of(&def))?)?.get("VODataTable") {
         Some(Value::Str(t)) => short_name(t).to_owned(),
         _ => String::new(),

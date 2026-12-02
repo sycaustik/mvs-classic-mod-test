@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use super::text;
 use super::ui::rows;
-use crate::fighter_port::{CHARACTER_DATA, CHARACTERS, pkg_of};
+use crate::fighter_port::{character_data_in, pkg_of, roster_keys_in};
 use crate::kind::{Cx, KindError};
 use crate::objview::{ObjView, field, num, string, truthy};
 
@@ -587,9 +587,9 @@ pub fn read_cosmetics(cx: &Cx<'_>) -> Result<Cosmetics, KindError> {
     let mut taunt: Vec<CosmeticItem> = Vec::new();
     let mut characters = IndexMap::new();
     let emote_global = r.at(EMOTE_GLOBAL)?;
-    for key in CHARACTERS {
-        let data = CHARACTER_DATA.iter().find(|(k, _)| k == key).map_or("", |(_, p)| p);
-        let c = r.at(data)?;
+    for key in roster_keys_in(cx) {
+        let data = character_data_in(cx, &key).unwrap_or_default();
+        let c = r.at(&data)?;
         let mut list = Vec::new();
         if let Some(Value::Array(refs)) = field(&c.p, "AvailableTauntData") {
             for v in refs {
@@ -617,7 +617,7 @@ pub fn read_cosmetics(cx: &Cx<'_>) -> Result<Cosmetics, KindError> {
         characters.insert(
             r.text_of(field(&c.p, "Slug")),
             CosCharacter {
-                key: (*key).to_owned(),
+                key,
                 fighter: enum_tail(field(&c.p, "AssociatedCharacter")),
                 taunts: slugs,
                 default_taunt: AssetRef { slug: r.text_of(field(&first.p, "Slug")), path: first.path.clone() },

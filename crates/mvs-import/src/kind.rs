@@ -131,6 +131,12 @@ impl Shared {
         deps::add(reads);
         v.clone().downcast::<T>().unwrap_or_else(|_| unreachable!("a slot holds its own type"))
     }
+
+    /// Installs a pre-built value of type `T` before any kind asks for it (no pak reads recorded).
+    pub fn insert<T: Any + Send + Sync>(&self, value: T) {
+        let slot = self.slots.lock().unwrap_or_else(|e| e.into_inner()).entry(TypeId::of::<T>()).or_default().clone();
+        let _ = slot.set((Arc::new(value) as Arc<dyn Any + Send + Sync>, Reads::default()));
+    }
 }
 
 /// One value per key made once in a run, a failure kept as the value (the per-path memos of the helpers several
@@ -174,6 +180,11 @@ pub struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    /// Extra custom or backported fighters registered for this import run (empty for a vanilla run).
+    pub fn extra_roster(&self) -> Arc<crate::fighter_port::ExtraRoster> {
+        self.shared.get_or_init(crate::fighter_port::ExtraRoster::default)
+    }
+
     /// The package and the top-level export a path names: `<package>.<export>`
     /// that export, a bare package path the export named as the package (UE's asset object: `/Game/A/B` is
     /// `/Game/A/B.B`).

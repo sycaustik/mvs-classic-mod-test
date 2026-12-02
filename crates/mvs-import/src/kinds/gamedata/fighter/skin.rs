@@ -476,14 +476,17 @@ pub fn bind_skin(b: &mut Bind<'_, '_>, mb: &MontageBind<'_>) -> Result<(), KindE
         return fail("no montages (the montages part runs first)");
     };
     let mons: HashSet<String> = montages.keys().cloned().collect();
-    let cd = character_data_of(cx, b.character_data)?;
-    let def = port_default_skin(cx, &b.key, b.port, cd.as_ref())?;
+    let cd = character_data_of(cx, b.character_data.as_deref())?;
+    let def = port_default_skin(cx, &b.key, &b.port, cd.as_ref())?;
     let sp = props_at(cx, &asset_of(&def))?;
     let mut out = Props::new();
 
     // Comp_Actor_VO.InitVOData: the applied skin's VODataTable in row order, and its tags.
-    let Some(table) = text(sp.get("VODataTable")) else { return fail(format!("{def}: no VODataTable")) };
-    let rows = crate::kinds::gamedata::vo_rows::vo_rows(cx, table, &|_| true)?;
+    let rows = match text(sp.get("VODataTable")) {
+        Some(table) => crate::kinds::gamedata::vo_rows::vo_rows(cx, table, &|_| true)?,
+        None if crate::fighter_port::custom_meta_in(cx, &b.key).is_some() => Vec::new(),
+        None => return fail(format!("{def}: no VODataTable")),
+    };
     let vo = rows
         .into_iter()
         .map(|(a, t, p, e, l)| {

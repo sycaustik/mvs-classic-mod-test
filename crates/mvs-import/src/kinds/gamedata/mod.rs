@@ -99,6 +99,21 @@ pub fn index() -> mvs_data::Index {
     }
 }
 
+/// The Index entry in `cx`, extending [`index`] with any custom or backported fighters in [`Cx::extra_roster`].
+pub fn index_in(cx: &Cx<'_>) -> mvs_data::Index {
+    let mut out = index();
+    for f in &cx.extra_roster().fighters {
+        if f.playable {
+            if !out.characters.contains(&f.key) {
+                out.characters.push(f.key.clone());
+            }
+        } else if !out.data_only.contains(&f.key) {
+            out.data_only.push(f.key.clone());
+        }
+    }
+    out
+}
+
 /// What an entry path names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry<'p> {
@@ -157,12 +172,32 @@ pub fn entry_of(p: &str) -> Option<Entry<'_>> {
     None
 }
 
+/// The entry a listed path names in `cx`, also accepting custom characters in [`Cx::extra_roster`].
+pub fn entry_of_in<'p>(cx: &Cx<'_>, p: &'p str) -> Option<Entry<'p>> {
+    if let Some(e) = entry_of(p) {
+        return Some(e);
+    }
+    let rest = p.strip_prefix("/GameData/Char/")?;
+    let (key, name) = rest.split_once('.')?;
+    (key == name && !key.contains('/') && crate::fighter_port::fighter_spec(cx, key).is_some())
+        .then_some(Entry::Char(key))
+}
+
 /// Every entry path, in gameDataKind's order: the Index, each FIGHTER_PORT key's, each stage's, then the tables.
 pub fn paths() -> Vec<String> {
     let mut out = vec![path::INDEX.to_owned()];
     out.extend(crate::fighter_port::FIGHTER_PORT.iter().map(|(k, _)| path::char(k)));
     out.extend(STAGES.iter().map(|k| path::stage(k)));
     out.extend(TABLES.iter().map(|(p, _)| (*p).to_owned()));
+    out
+}
+
+/// Every entry path in `cx`, appending any custom fighters in [`Cx::extra_roster`].
+pub fn paths_in(cx: &Cx<'_>) -> Vec<String> {
+    let mut out = paths();
+    for f in &cx.extra_roster().fighters {
+        out.push(path::char(&f.key));
+    }
     out
 }
 
@@ -192,16 +227,16 @@ impl Kind for GameData {
         "application/octet-stream"
     }
 
-    /// [`paths`].
-    fn list(&self, _: &Cx<'_>) -> Result<Vec<Item>, KindError> {
-        Ok(paths().into_iter().map(Item::new).collect())
+    /// [`paths_in`].
+    fn list(&self, cx: &Cx<'_>) -> Result<Vec<Item>, KindError> {
+        Ok(paths_in(cx).into_iter().map(Item::new).collect())
     }
 
     fn build(&self, cx: &Cx<'_>, item: &Item) -> Result<Vec<u8>, KindError> {
         let p = item.path.as_str();
-        let e = entry_of(p).ok_or_else(|| KindError::NotFound(format!("gamedata: no entry {p}")))?;
+        let e = entry_of_in(cx, p).ok_or_else(|| KindError::NotFound(format!("gamedata: no entry {p}")))?;
         match e {
-            Entry::Index => encode(p, &index()),
+            Entry::Index => encode(p, &index_in(cx)),
             Entry::Char(k) => encode(p, &char::char_entry(cx, k)?),
             Entry::Stage(k) => encode(p, &stage::stage_entry(cx, k)?),
             Entry::Items => encode(p, &items::items(cx)?),

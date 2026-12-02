@@ -55,14 +55,158 @@ pub struct AnimSet {
     pub tag: &'static str,
 }
 
+/// Owned counterpart of [`FighterPort`] usable for both static beta fighters and runtime-discovered custom characters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FighterSpec {
+    pub folder: String,
+    pub anim_dirs: Option<Vec<String>>,
+    pub anim_skip: Option<Vec<String>>,
+    pub montages_by_type: bool,
+    pub branch_groups: Option<Vec<String>>,
+    pub anim_sets: Option<AnimSetsOwned>,
+    pub animbp: String,
+    pub anim_node_kinds: bool,
+    pub extra_skins: Option<Vec<String>>,
+    pub default_skin: Option<String>,
+    pub character_data: Option<String>,
+    pub pawn: Option<String>,
+    pub box_dirs: Option<Vec<String>>,
+    pub companion_of: Option<String>,
+}
+
+/// Owned counterpart of [`AnimSets`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimSetsOwned {
+    pub graph: String,
+    pub sets: Vec<(String, AnimSetOwned)>,
+}
+
+/// Owned counterpart of [`AnimSet`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimSetOwned {
+    pub animbp: String,
+    pub tag: String,
+}
+
+impl From<&FighterPort> for FighterSpec {
+    fn from(p: &FighterPort) -> Self {
+        let vec = |s: Option<&[&str]>| s.map(|l| l.iter().map(|x| (*x).to_owned()).collect());
+        FighterSpec {
+            folder: p.folder.to_owned(),
+            anim_dirs: vec(p.anim_dirs),
+            anim_skip: vec(p.anim_skip),
+            montages_by_type: p.montages_by_type,
+            branch_groups: vec(p.branch_groups),
+            anim_sets: p.anim_sets.map(|a| AnimSetsOwned {
+                graph: a.graph.to_owned(),
+                sets: a
+                    .sets
+                    .iter()
+                    .map(|(n, s)| {
+                        ((*n).to_owned(), AnimSetOwned { animbp: s.animbp.to_owned(), tag: s.tag.to_owned() })
+                    })
+                    .collect(),
+            }),
+            animbp: p.animbp.to_owned(),
+            anim_node_kinds: p.anim_node_kinds,
+            extra_skins: vec(p.extra_skins),
+            default_skin: p.default_skin.map(str::to_owned),
+            character_data: p.character_data.map(str::to_owned),
+            pawn: p.pawn.map(str::to_owned),
+            box_dirs: vec(p.box_dirs),
+            companion_of: p.companion_of.map(str::to_owned),
+        }
+    }
+}
+
+/// One extra custom or backported fighter registered for an import run alongside the 23 beta characters.
+#[derive(Clone, Debug)]
+pub struct ExtraFighter {
+    /// Lowercase roster key (never collides with [`CHARACTERS`] or [`FIGHTER_PORT`]).
+    pub key: String,
+    /// Its CharacterData package path (`/Game/...`, no object suffix), when playable.
+    pub character_data: Option<String>,
+    /// Whether the character is selectable on the roster (false for data-only companions).
+    pub playable: bool,
+    /// Import filters for its folder, AnimBP, branch groups, skins and pawn.
+    pub spec: FighterSpec,
+    /// Runtime delegation metadata written into [`mvs_data::CharData::custom`].
+    pub meta: mvs_data::CustomCharMeta,
+}
+
+/// Extra fighters supplied to an import run through [`crate::kind::Shared`]. Empty for vanilla beta imports.
+#[derive(Clone, Debug, Default)]
+pub struct ExtraRoster {
+    pub fighters: Vec<ExtraFighter>,
+}
+
+impl ExtraRoster {
+    pub fn get(&self, key: &str) -> Option<&ExtraFighter> {
+        self.fighters.iter().find(|f| f.key == key)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fighters.is_empty()
+    }
+}
+
 /// The filters of `key` (a playable or a data-only key).
 pub fn fighter_port(key: &str) -> Option<&'static FighterPort> {
     FIGHTER_PORT.iter().find(|(k, _)| *k == key).map(|(_, p)| p)
 }
 
+/// The filters of `key` in `cx`, checking the beta table first and then any [`ExtraRoster`].
+pub fn fighter_spec(cx: &Cx<'_>, key: &str) -> Option<FighterSpec> {
+    if let Some(p) = fighter_port(key) {
+        return Some(FighterSpec::from(p));
+    }
+    cx.extra_roster().get(key).map(|f| f.spec.clone())
+}
+
 /// The CharacterData package of playable key `key` (`CHARACTER_DATA[key]`).
 pub fn character_data(key: &str) -> Option<&'static str> {
     CHARACTER_DATA.iter().find(|(k, _)| *k == key).map(|(_, p)| *p)
+}
+
+/// The CharacterData package of `key` in `cx`, checking the beta table first and then any [`ExtraRoster`].
+pub fn character_data_in(cx: &Cx<'_>, key: &str) -> Option<String> {
+    if let Some(p) = character_data(key) {
+        return Some(p.to_owned());
+    }
+    cx.extra_roster().get(key).and_then(|f| f.character_data.clone().or_else(|| f.spec.character_data.clone()))
+}
+
+/// Every playable roster key in `cx` (beta roster in order, followed by playable [`ExtraRoster`] entries).
+pub fn roster_keys_in(cx: &Cx<'_>) -> Vec<String> {
+    let mut out: Vec<String> = CHARACTERS.iter().map(|k| (*k).to_owned()).collect();
+    for f in &cx.extra_roster().fighters {
+        if f.playable {
+            out.push(f.key.clone());
+        }
+    }
+    out
+}
+
+/// Every fighter key in `cx` (beta [`FIGHTER_PORT`] in order, followed by all [`ExtraRoster`] entries).
+pub fn all_keys_in(cx: &Cx<'_>) -> Vec<String> {
+    let mut out: Vec<String> = FIGHTER_PORT.iter().map(|(k, _)| (*k).to_owned()).collect();
+    for f in &cx.extra_roster().fighters {
+        out.push(f.key.clone());
+    }
+    out
+}
+
+/// Whether `key` is a playable roster character in `cx`.
+pub fn is_roster_key_in(cx: &Cx<'_>, key: &str) -> bool {
+    CHARACTERS.contains(&key) || cx.extra_roster().get(key).is_some_and(|f| f.playable)
+}
+
+/// Custom character metadata for `key` when it comes from [`ExtraRoster`] (`None` for vanilla beta characters).
+pub fn custom_meta_in(cx: &Cx<'_>, key: &str) -> Option<mvs_data::CustomCharMeta> {
+    if fighter_port(key).is_some() {
+        return None;
+    }
+    cx.extra_roster().get(key).map(|f| f.meta.clone())
 }
 
 // paths
@@ -98,11 +242,11 @@ pub fn character_data_of<'a>(cx: &Cx<'a>, character_data: Option<&str>) -> Resul
 pub fn port_default_skin(
     cx: &Cx<'_>,
     key: &str,
-    port: &FighterPort,
+    port: &FighterSpec,
     cd: Option<&ObjView<'_>>,
 ) -> Result<String, KindError> {
-    if let Some(d) = port.default_skin {
-        return Ok(d.to_owned());
+    if let Some(d) = &port.default_skin {
+        return Ok(d.clone());
     }
     let Some(cd) = cd else {
         return Err(KindError::Failed(format!(

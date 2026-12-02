@@ -19,7 +19,7 @@ use super::anim_graph::{
     AnimBp, anim_node_props, anim_nodes, child_props, exposed_inputs, prop_name, slot_holds, state_machines, struct_of,
 };
 use super::bag::{arr_of, at, b_or, n_or, num, obj, or, s, s_or, some, str_of, tail, truthy};
-use crate::fighter_port::{FighterPort, fighter_port};
+use crate::fighter_port::{FighterSpec, fighter_spec};
 use crate::kind::{Cx, KindError};
 use crate::kinds::gamedata::shape::{
     cdo_path, deep_update, defaults_or_properties, enums_for, fail, native, properties, shape_value, short_name,
@@ -171,8 +171,8 @@ impl Body<'_, '_, '_> {
         self.b.cx
     }
 
-    fn port(&self) -> &FighterPort {
-        self.b.port
+    fn port(&self) -> &FighterSpec {
+        &self.b.port
     }
 
     fn shape(&self, v: &Value) -> Result<Value, KindError> {
@@ -183,27 +183,32 @@ impl Body<'_, '_, '_> {
     /// under it, '.' the folder's own packages alone; anim_skip left out), in the folders' order.
     fn anims(&self) -> &Anims {
         self.anims.get_or_init(|| {
-            let root = self.port().folder;
+            let root = self.port().folder.as_str();
             let cat = &self.cx().catalog;
             let all = cat.list_packages(root, true, None);
             let bs = cat.list_packages(root, true, Some(BLEND_SPACE_1D));
             let comp = cat.list_packages(root, true, Some(ANIM_COMPOSITE));
             let rel = |p: &str| p.get(root.len() + 1..).unwrap_or_default().to_owned();
-            let skip = self.port().anim_skip.unwrap_or_default();
+            let skip: &[String] = self.port().anim_skip.as_deref().unwrap_or_default();
             let mut out: Vec<String> = Vec::new();
-            for d in self.port().anim_dirs.unwrap_or(&["Animations"]) {
+            let dirs: Vec<&str> = self
+                .port()
+                .anim_dirs
+                .as_ref()
+                .map_or_else(|| vec!["Animations"], |d| d.iter().map(String::as_str).collect());
+            for d in dirs {
                 let pre = d.to_lowercase() + "/";
                 out.extend(
                     all.iter()
                         .filter(
-                            |p| if *d == "." { !rel(p).contains('/') } else { rel(p).to_lowercase().starts_with(&pre) },
+                            |p| if d == "." { !rel(p).contains('/') } else { rel(p).to_lowercase().starts_with(&pre) },
                         )
                         .cloned(),
                 );
             }
             let kept = out
                 .into_iter()
-                .filter(|p| !skip.iter().any(|s| rel(p) == *s || (s.ends_with('/') && rel(p).starts_with(s))))
+                .filter(|p| !skip.iter().any(|s| rel(p) == *s || (s.ends_with('/') && rel(p).starts_with(s.as_str()))))
                 .collect();
             let low = |v: Vec<String>| v.into_iter().map(|p| p.to_lowercase()).collect();
             Anims { all: kept, blend_spaces: low(bs), composites: low(comp) }
@@ -272,9 +277,9 @@ pub struct BodySources {
 
 /// The pawn class of a character: the key of PGI_GlobalData's CharacterDataByFighter whose value is the character's
 /// CharacterData; a data-only key's from its port table entry.
-pub fn pawn_class_of(cx: &Cx<'_>, port: &FighterPort, character_data: Option<&str>) -> Result<String, KindError> {
-    if let Some(p) = port.pawn {
-        return Ok(p.to_owned());
+pub fn pawn_class_of(cx: &Cx<'_>, port: &FighterSpec, character_data: Option<&str>) -> Result<String, KindError> {
+    if let Some(p) = &port.pawn {
+        return Ok(p.clone());
     }
     let Some(cd) = character_data else { return fail("no CharacterData and no pawn in the port table") };
     let pgi = defaults_or_properties(&cx.object(PGI_GLOBAL_DATA)?)?;
@@ -326,7 +331,7 @@ fn mirror_nodes(bp: &AnimBp) -> Vec<Value> {
 /// mirrors with this table: dropping it changes that preview. A port-made entry, no build fact.
 const UNREAD_MIRROR_TABLES: &[(&str, &str)] = &[("irongiant", "C017_MirrorTable")];
 
-fn mirror_table_unread(cx: &Cx<'_>, key: &str, port: &FighterPort) -> Result<Option<String>, KindError> {
+fn mirror_table_unread(cx: &Cx<'_>, key: &str, port: &FighterSpec) -> Result<Option<String>, KindError> {
     let Some((_, name)) = UNREAD_MIRROR_TABLES.iter().find(|(k, _)| *k == key) else { return Ok(None) };
     let path = format!("{}/{name}", port.folder);
     let o = cx.object(&path)?;
@@ -338,16 +343,19 @@ fn mirror_table_unread(cx: &Cx<'_>, key: &str, port: &FighterPort) -> Result<Opt
 
 /// The body's sources for a character key.
 pub fn body_sources(cx: &Cx<'_>, key: &str) -> Result<BodySources, KindError> {
-    let Some(port) = fighter_port(key) else { return fail(format!("fighter data {key}: no entry in the port table")) };
-    sources(cx, key, port, super::character_data_of_key(key, port))
+    let Some(port) = fighter_spec(cx, key) else {
+        return fail(format!("fighter data {key}: no entry in the port table"));
+    };
+    let cd = super::character_data_of_key(cx, key, &port);
+    sources(cx, key, &port, cd.as_deref())
 }
 
 /// The body's sources of the character a bind is for.
 pub fn body_sources_of(b: &Bind<'_, '_>) -> Result<BodySources, KindError> {
-    sources(b.cx, &b.key, b.port, b.character_data)
+    sources(b.cx, &b.key, &b.port, b.character_data.as_deref())
 }
 
-fn sources(cx: &Cx<'_>, key: &str, port: &FighterPort, character_data: Option<&str>) -> Result<BodySources, KindError> {
+fn sources(cx: &Cx<'_>, key: &str, port: &FighterSpec, character_data: Option<&str>) -> Result<BodySources, KindError> {
     let pawn = pawn_class_of(cx, port, character_data)?;
     let pawn_cdo = cx.object(&cdo_path(&pawn))?;
     let base_cdo = cx.object(&cdo_path(BASE_FIGHTER))?;
@@ -487,12 +495,12 @@ fn dump_form(body: &Body<'_, '_, '_>, cls: &str, p: &mut Props, raw: &Props) -> 
 /// further set), in either order (C023B_AnimBP has them the other way round: then true is the further set). Which
 /// class goes on which node is in the ubergraph's bytecode and is declared, not read; the node shapes are checked and
 /// anything else stops. BlendTime[i] is the time of a switch to pose i.
-fn anim_sets(body: &Body<'_, '_, '_>, decl: &crate::fighter_port::AnimSets) -> Result<(Value, Value), KindError> {
+fn anim_sets(body: &Body<'_, '_, '_>, decl: &crate::fighter_port::AnimSetsOwned) -> Result<(Value, Value), KindError> {
     if decl.sets.len() != 1 {
         return fail("animSets: one further set is the form read (a BlendListByBool)");
     }
-    let (name, st) = decl.sets[0];
-    let bp = AnimBp::load(body.cx(), &class_of_pkg(decl.graph))?;
+    let (name, st) = &decl.sets[0];
+    let bp = AnimBp::load(body.cx(), &class_of_pkg(&decl.graph))?;
     let nodes = anim_node_props(&bp.native);
     let props = &bp.cdo;
     let node_at = |x: &Value| -> Option<&Props> { nodes.get(n_or(at(x, "LinkID"), f64::NAN) as usize).copied() };
@@ -525,7 +533,7 @@ fn anim_sets(body: &Body<'_, '_, '_>, decl: &crate::fighter_port::AnimSets) -> R
     }
     let p1 = pose.get(1).and_then(|p| props.get(prop_name(p))).cloned().unwrap_or(Value::Null);
     let kinds: Vec<&str> = pose.iter().map(|p| struct_of(p)).collect();
-    if kinds != layer_graph || str_of(at(&p1, "Tag")) != Some(st.tag) {
+    if kinds != layer_graph || str_of(at(&p1, "Tag")) != Some(st.tag.as_str()) {
         return fail(format!(
             "animSets: {}: the poses of the blend are not a LinkedAnimLayer and a LinkedAnimGraph tagged {}",
             decl.graph, st.tag
@@ -541,18 +549,18 @@ fn anim_sets(body: &Body<'_, '_, '_>, decl: &crate::fighter_port::AnimSets) -> R
     let t = |i: usize| time.get(i).cloned().unwrap_or(Value::Null);
     let mut bt = Props::new();
     bt.insert("base".into(), t(if flip { 1 } else { 0 }));
-    bt.insert(name.to_owned(), t(if flip { 0 } else { 1 }));
+    bt.insert(name.clone(), t(if flip { 0 } else { 1 }));
     let blend = obj([
         ("node", s(bname)),
-        ("onTrue", s(if flip { name } else { "base" })),
-        ("onFalse", s(if flip { "base" } else { name })),
+        ("onTrue", s(if flip { name.as_str() } else { "base" })),
+        ("onFalse", s(if flip { "base" } else { name.as_str() })),
         ("blendTime", Value::Obj(bt)),
         ("blendType", tail_of("BlendType")?),
         ("transitionType", tail_of("TransitionType")?),
         ("resetChildOnActivation", req(&bl, "bResetChildOnActivation", "animSets blend")?.clone()),
     ]);
     let mut sets = Props::new();
-    sets.insert(name.to_owned(), set_props(body.cx(), &body.b.key, &class_of_pkg(st.animbp))?);
+    sets.insert(name.clone(), set_props(body.cx(), &body.b.key, &class_of_pkg(&st.animbp))?);
     Ok((Value::Obj(sets), blend))
 }
 
@@ -968,9 +976,9 @@ pub fn polymorph_anim_set(cx: &Cx<'_>, key: &str, anim_cls: &str) -> Result<Poly
 /// fallSpace, wallSpaces, slotHolds, animNodes and skeleton.
 pub fn bind_body(b: &mut Bind<'_, '_>) -> Result<(), KindError> {
     let cx = b.cx;
-    let port = b.port;
-    let src = sources(cx, &b.key, port, b.character_data)?;
+    let src = sources(cx, &b.key, &b.port, b.character_data.as_deref())?;
     let body = Body { b: &*b, anims: OnceCell::new(), comp_defaults: RefCell::new(HashMap::new()) };
+    let port = &body.b.port;
     let pawn_cls = cx.object(&src.pawn)?;
     let pawn_cdo = cx.object(&cdo_path(&src.pawn))?;
     let base_cls = cx.object(BASE_FIGHTER)?;
@@ -988,7 +996,7 @@ pub fn bind_body(b: &mut Bind<'_, '_>) -> Result<(), KindError> {
     // (`EvadeGroundToAir?` is not resolved over the CDOs: the sim reads pawn['EvadeGroundToAir?'], absent where the
     // pawn keeps BaseFighter's false)
     // 3. the anim set and the further ones
-    let anim_set = set_props(cx, &key, &class_of_pkg(port.animbp))?;
+    let anim_set = set_props(cx, &key, &class_of_pkg(&port.animbp))?;
     out.insert("animSet".into(), anim_set.clone());
     let mut more = Value::Obj(Props::new());
     if let Some(decl) = &port.anim_sets {

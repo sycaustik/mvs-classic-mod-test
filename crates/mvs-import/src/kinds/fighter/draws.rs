@@ -54,7 +54,7 @@ use mvs_uasset::value::{Props, Value};
 use serde::{Deserialize, Serialize};
 
 use super::table::{ACTOR_TABLE, ActorRow, Row};
-use crate::fighter_port::{FighterPort, asset_name, asset_of, character_data_of, pkg_of, port_default_skin};
+use crate::fighter_port::{FighterSpec, asset_name, asset_of, character_data_of, pkg_of, port_default_skin};
 use crate::kind::{Cx, KindError, Memo};
 use crate::kinds::gamedata::fighter::montages::export_name;
 use crate::kinds::gamedata::fighter::paths::skin_montages;
@@ -271,12 +271,12 @@ const VARIANTS: [(&str, &str); 4] = [
 pub fn bind_fighter_draws(
     cx: &Cx<'_>,
     key: &str,
-    port: &FighterPort,
+    port: &FighterSpec,
     character_data: Option<&str>,
     data: &FighterData,
 ) -> Result<Draws, KindError> {
     let picks: Vec<String> = data.skins.iter().flat_map(IndexMap::keys).cloned().collect();
-    let extra: &[&str] = port.extra_skins.unwrap_or(&[]);
+    let extra: &[String] = port.extra_skins.as_deref().unwrap_or(&[]);
     // (a key with no skin draws nothing of its own: a table row naming it is an error, not a row dropped)
     if picks.is_empty() && extra.is_empty() {
         let rows: Vec<&str> = ACTOR_TABLE
@@ -355,7 +355,7 @@ pub fn bind_fighter_draws(
     let looks = look_meshes(cx, key, &picks.iter().map(|p| pick_pkg(p)).collect::<Result<Vec<_>, _>>()?)?;
     let mut skin_slots: IndexMap<String, IndexMap<String, SkinMesh>> = IndexMap::new();
     let skin_pkgs: Vec<String> =
-        picks.iter().map(|p| pick_pkg(p)).chain(extra.iter().map(|e| Ok((*e).to_owned()))).collect::<Result<_, _>>()?;
+        picks.iter().map(|p| pick_pkg(p)).chain(extra.iter().map(|e| Ok(e.clone()))).collect::<Result<_, _>>()?;
     for pkg in &skin_pkgs {
         let sp = skin_props(pkg)?;
         let Some(main) = str_of(cx, field(&sp, "MeshOverride")) else {
@@ -577,7 +577,7 @@ pub fn bind_fighter_draws(
 // Unverified: SkinMesdhOverride / SkinOverride (the mesh by the owner's AppliedSkin, AnimNotify_SubMeshSpawn
 // NotifyBegin @112-2097) are not read: the notify's own Mesh is the row. Only Rick's two Meeseeks cheer montages set
 // one (SkinMesdhOverride: C020_S03 and C020B_S00 to their Meeseeks meshes), which no view draws yet.
-fn notify_rows(cx: &Cx<'_>, port: &FighterPort, skin_mons: &[String]) -> Result<Vec<DrawRow>, KindError> {
+fn notify_rows(cx: &Cx<'_>, port: &FighterSpec, skin_mons: &[String]) -> Result<Vec<DrawRow>, KindError> {
     let mut out: Vec<DrawRow> = Vec::new();
     for n in sub_mesh_notifies(cx, port, skin_mons)? {
         let Some(mesh) = n.mesh.as_deref().filter(|_| n.cls == SPAWN) else { continue };

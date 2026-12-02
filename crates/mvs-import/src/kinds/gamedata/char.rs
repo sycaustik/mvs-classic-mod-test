@@ -7,7 +7,7 @@ use super::def::char_def;
 use super::fighter::fighter_data;
 use super::perks::char_perks;
 use super::skin_audio::skin_audio;
-use crate::fighter_port::CHARACTERS;
+use crate::fighter_port::{custom_meta_in, is_roster_key_in};
 use crate::kind::{Cx, KindError};
 
 /// The bone box tracks of spawned actors' components (BoxIndex.boneBoxes: Bugs's ItemHelper_BananaGuard_C
@@ -36,8 +36,9 @@ pub fn char_entry(cx: &Cx<'_>, key: &str) -> Result<CharData, KindError> {
     let mut fighter = fighter_data(cx, key)?;
     let (mut boxes, box_data) = bind_boxes(cx, key, &fighter)?;
     lay_bone_boxes(&mut fighter, &mut boxes)?;
-    let own = CHARACTERS.contains(&key);
+    let own = is_roster_key_in(cx, key);
     let (perks, skin_audio) = if own { (Some(char_perks(cx, key)?), Some(skin_audio(cx, key)?)) } else { (None, None) };
     let (def, def_extra) = char_def(&mut fighter, key)?;
-    Ok(CharData { key: key.to_owned(), fighter, boxes, box_data, def, def_extra, perks, skin_audio })
+    let custom = custom_meta_in(cx, key);
+    Ok(CharData { key: key.to_owned(), fighter, boxes, box_data, def, def_extra, perks, skin_audio, custom })
 }

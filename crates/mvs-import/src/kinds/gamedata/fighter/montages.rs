@@ -20,7 +20,7 @@ use mvs_uasset::locres::LocresTable;
 use super::Bind;
 use super::anim_graph::{child_props, prop_name};
 use super::bag::{arr_of, at, num, obj, s, str_of, tail, truthy};
-use crate::fighter_port::FighterPort;
+use crate::fighter_port::FighterSpec;
 use crate::kind::{Cx, KindError};
 use crate::kinds::gamedata::shape::{
     cdo_path, deep_update, defaults_or_properties, enums_for, fail, native, properties, shape_value, short_name,
@@ -646,10 +646,10 @@ pub fn bind_montage(b: &MontageBind<'_>, path: &str) -> Result<Montage, KindErro
 // ---- the sets
 
 /// Whether `pkg` (a package path under the character's folder) is under its anim_skip.
-pub(super) fn skipped(port: &FighterPort, pkg: &str) -> bool {
-    let Some(skip) = port.anim_skip else { return false };
+pub(super) fn skipped(port: &FighterSpec, pkg: &str) -> bool {
+    let Some(skip) = &port.anim_skip else { return false };
     let rel = pkg.get(port.folder.len() + 1..).unwrap_or_default();
-    skip.iter().any(|s| rel == *s || (s.ends_with('/') && rel.starts_with(s)))
+    skip.iter().any(|s| rel == *s || (s.ends_with('/') && rel.starts_with(s.as_str())))
 }
 
 /// A package's place in the data, whose sets are sorted as Windows file paths: the folder its glob named, then each
@@ -670,11 +670,13 @@ pub(super) fn js_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// The packages of class `cls` under the character's anim folders (anim_dirs, default Animations: each with its
 /// subfolders, '.' the folder's own alone), minus anim_skip, in the data's order (file_order).
-fn anim_packages(cx: &Cx<'_>, port: &FighterPort, cls: &str) -> Vec<String> {
+fn anim_packages(cx: &Cx<'_>, port: &FighterSpec, cls: &str) -> Vec<String> {
     let mut found = Vec::new();
-    for d in port.anim_dirs.unwrap_or(&["Animations"]) {
-        let base = if *d == "." { port.folder.to_owned() } else { format!("{}/{d}", port.folder) };
-        for p in cx.catalog.list_packages(&base, *d != ".", Some(cls)) {
+    let dirs: Vec<&str> =
+        port.anim_dirs.as_ref().map_or_else(|| vec!["Animations"], |d| d.iter().map(String::as_str).collect());
+    for d in dirs {
+        let base = if d == "." { port.folder.clone() } else { format!("{}/{d}", port.folder) };
+        for p in cx.catalog.list_packages(&base, d != ".", Some(cls)) {
             if !skipped(port, &p) {
                 found.push((file_order(&base, &p), p));
             }
@@ -685,7 +687,7 @@ fn anim_packages(cx: &Cx<'_>, port: &FighterPort, cls: &str) -> Vec<String> {
 
 /// The character's montage packages: the AnimMontages of its anim folders named *Montage* (any name with
 /// montages_by_type), in the data's order.
-pub fn montage_packages(cx: &Cx<'_>, port: &FighterPort) -> Vec<String> {
+pub fn montage_packages(cx: &Cx<'_>, port: &FighterSpec) -> Vec<String> {
     let l = anim_packages(cx, port, ANIM_MONTAGE);
     if port.montages_by_type {
         return l;
@@ -695,7 +697,7 @@ pub fn montage_packages(cx: &Cx<'_>, port: &FighterPort) -> Vec<String> {
 
 /// The character's sequence packages: the AnimSequences of its anim folders not named *Montage*, in the data's order
 /// (seqNotifies' sequences).
-pub fn sequence_packages(cx: &Cx<'_>, port: &FighterPort) -> Vec<String> {
+pub fn sequence_packages(cx: &Cx<'_>, port: &FighterSpec) -> Vec<String> {
     anim_packages(cx, port, ANIM_SEQUENCE)
         .into_iter()
         .filter(|p| !p[p.rfind('/').map_or(0, |i| i + 1)..].contains("Montage"))
@@ -707,7 +709,7 @@ pub fn sequence_packages(cx: &Cx<'_>, port: &FighterPort) -> Vec<String> {
 /// The montages part: writes seqNotifies, branchGroups, montages and meshComposites.
 pub fn bind_montages(bd: &mut Bind<'_, '_>, mb: &MontageBind<'_>) -> Result<(), KindError> {
     let cx = bd.cx;
-    let port = bd.port;
+    let port = &bd.port;
     // seqNotifies: every AnimSequence of the anim folders (packages not named *Montage*) with an emitted notify, keyed
     // by the sequence's name.
     let mut seqs = Props::new();
@@ -723,7 +725,7 @@ pub fn bind_montages(bd: &mut Bind<'_, '_>, mb: &MontageBind<'_>) -> Result<(), 
 
     // branchGroups: the BranchGroup assets whose package names start with the port table's prefixes, by name.
     let mut found = Vec::new();
-    for pre in port.branch_groups.unwrap_or_default() {
+    for pre in port.branch_groups.as_deref().unwrap_or_default() {
         let cut = pre.rfind('/').unwrap_or(0);
         let dir = &pre[..cut];
         let start = pre[cut + 1..].to_lowercase();
@@ -765,9 +767,9 @@ pub fn bind_montages(bd: &mut Bind<'_, '_>, mb: &MontageBind<'_>) -> Result<(), 
             let pkgs = comp_pkgs.get_or_insert_with(|| {
                 sort_by_key(
                     cx.catalog
-                        .list_packages(port.folder, true, Some(ANIM_COMPOSITE))
+                        .list_packages(&port.folder, true, Some(ANIM_COMPOSITE))
                         .into_iter()
-                        .map(|p| (file_order(port.folder, &p), p))
+                        .map(|p| (file_order(&port.folder, &p), p))
                         .collect(),
                 )
             });

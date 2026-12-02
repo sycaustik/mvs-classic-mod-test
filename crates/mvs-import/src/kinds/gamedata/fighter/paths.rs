@@ -23,7 +23,7 @@ use mvs_data::fighter::Paths;
 use super::bag::{arr_of, at, str_of};
 use super::montages::{js_cmp, skipped};
 use super::sub_mesh::sub_mesh_notifies;
-use crate::fighter_port::{FighterPort, asset_name, asset_of, character_data_of, pkg_of, port_default_skin};
+use crate::fighter_port::{FighterSpec, asset_name, asset_of, character_data_of, pkg_of, port_default_skin};
 use crate::kind::{Cx, KindError};
 use crate::kinds::gamedata::shape::{fail, properties};
 
@@ -313,7 +313,7 @@ fn export_name(p: &str) -> &str {
 
 /// Whether a package under the character's folder is one of its sequences: under its anim_dirs, or (no companion key)
 /// under EXTRA_CLIPS or among the skins' sequences. Compared without case: the build's paths are case-blind.
-fn taken(key: &str, port: &FighterPort, pkg: &str, skin_seqs: &HashSet<String>) -> bool {
+fn taken(key: &str, port: &FighterSpec, pkg: &str, skin_seqs: &HashSet<String>) -> bool {
     let rel = pkg.get(port.folder.len() + 1..).unwrap_or_default().to_lowercase();
     if port.companion_of.is_none() && skin_seqs.contains(&pkg.to_lowercase()) {
         return true;
@@ -322,12 +322,9 @@ fn taken(key: &str, port: &FighterPort, pkg: &str, skin_seqs: &HashSet<String>) 
         let s = s.to_lowercase();
         if s.ends_with('/') { rel.starts_with(&s) } else { rel == s }
     };
-    if port
-        .anim_dirs
-        .unwrap_or(&["Animations"])
-        .iter()
-        .any(|d| if *d == "." { !rel.contains('/') } else { under(&format!("{d}/")) })
-    {
+    let anim_dirs: Vec<&str> =
+        port.anim_dirs.as_ref().map_or_else(|| vec!["Animations"], |d| d.iter().map(String::as_str).collect());
+    if anim_dirs.iter().any(|d| if *d == "." { !rel.contains('/') } else { under(&format!("{d}/")) }) {
         return true;
     }
     port.companion_of.is_none() && table(EXTRA_CLIPS, key).iter().any(|s| under(s))
@@ -342,7 +339,7 @@ const SKIN_MONTAGES: [&str; 5] =
 pub fn skin_montages(
     cx: &Cx<'_>,
     key: &str,
-    port: &FighterPort,
+    port: &FighterSpec,
     character_data: Option<&str>,
     skin_names: &[String],
 ) -> Result<Vec<String>, KindError> {
@@ -403,7 +400,7 @@ fn skin_sequences(cx: &Cx<'_>, montages: &[String]) -> Result<HashSet<String>, K
 pub fn bind_paths(
     cx: &Cx<'_>,
     key: &str,
-    port: &FighterPort,
+    port: &FighterSpec,
     character_data: Option<&str>,
     skin_names: &[String],
 ) -> Result<Paths, KindError> {
@@ -419,7 +416,7 @@ pub fn bind_paths(
     // clips
     let mut seq_pkgs: Vec<String> = cx
         .catalog
-        .list_packages(port.folder, true, Some(ANIM_SEQUENCE))
+        .list_packages(&port.folder, true, Some(ANIM_SEQUENCE))
         .into_iter()
         .filter(|p| taken(key, port, p, &skin_seqs) && !skipped(port, p))
         .collect();
@@ -457,8 +454,8 @@ pub fn bind_paths(
     let clips = names.into_iter().map(|n| (n.clone(), clip_obj[n].0.clone())).collect();
 
     // meshes
-    let mut folder_pkgs = cx.catalog.list_packages(port.folder, true, Some(SKELETAL_MESH));
-    folder_pkgs.extend(cx.catalog.list_packages(port.folder, true, Some(STATIC_MESH)));
+    let mut folder_pkgs = cx.catalog.list_packages(&port.folder, true, Some(SKELETAL_MESH));
+    folder_pkgs.extend(cx.catalog.list_packages(&port.folder, true, Some(STATIC_MESH)));
     let by_base: HashSet<String> = folder_pkgs.iter().map(|p| base_name(p).to_lowercase()).collect();
     let mut far: Vec<String> = Vec::new();
     for m in table(ACTOR_MESHES, key) {

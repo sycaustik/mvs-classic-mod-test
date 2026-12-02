@@ -15,6 +15,7 @@
 //!   mod layer over the player's mod paks.
 
 pub mod catalog;
+pub mod custom_chars;
 pub mod deps;
 pub mod fighter_port;
 pub mod game;

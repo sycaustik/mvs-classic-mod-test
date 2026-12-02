@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use self::fonts::FaceData;
 use self::menu::{AccountLevelRow, ArcadeNames, MenuData, PerkInfo, menu_data};
 use self::widget::{Obj, WidgetReader, truthy};
-use crate::fighter_port::{CHARACTERS, character_data};
+use crate::fighter_port::{character_data_in, roster_keys_in};
 use crate::game::{UI_ENTRIES, UI_KIND_VERSION, exported, ui_entry_path};
 use crate::json::{Json, props_json, to_vec};
 use crate::kind::{Cx, Item, Kind, KindError};
@@ -510,11 +510,11 @@ fn bind_bundle(cx: &Cx<'_>, hud: bool) -> Result<Vec<u8>, KindError> {
 
     // the ported characters (the Lab's fighters, their portraits)
     let mut chars: Vec<(String, ObjView<'_>)> = Vec::new();
-    for key in CHARACTERS {
-        let Some(cd) = character_data(key) else {
+    for key in roster_keys_in(cx) {
+        let Some(cd) = character_data_in(cx, &key) else {
             return failed(format!("ui: {key}: no CharacterData in the port's table"));
         };
-        chars.push(((*key).to_owned(), cx.object(&exported(cd))?));
+        chars.push((key, cx.object(&exported(&cd))?));
     }
     let mut portraits: IndexMap<String, String> = IndexMap::new();
     if hud {

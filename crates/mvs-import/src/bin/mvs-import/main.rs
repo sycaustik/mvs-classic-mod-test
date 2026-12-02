@@ -3,6 +3,7 @@
 //! The paks are the developer's (`--paks <dir>`, else `MVS_PAKS`, else `content/local.json`'s "paks"); the key is read
 //! from the exe beside them, never given or printed. Every command prints its wall time.
 
+mod chars;
 mod compare;
 mod menuscene_compare;
 mod mods;
@@ -51,6 +52,7 @@ const USAGE: &str = "mvs-import [--paks <dir>] <command>
                                      the store's mod layer from the mods (--data: its mods.json's list and order
                                      over the paks of --mods, else every pak of --mods in name order; none: the
                                      layer deleted); prints the report
+  chars inspect|apply|clear ...      inspect custom character .paks or build/clear the opt-in <store>/chars/ layer
   layer-check --store <dir> --whole <dir>
                                      the layer of --store against --whole, the same kinds imported whole over the
                                      same mods (import --mods): each entry of the layer is the whole import's,
@@ -80,6 +82,7 @@ fn main() {
         Some("entry") => cmd_entry(paks, &mut args[1..].to_vec()),
         Some("compare") => cmd_compare(&mut args[1..].to_vec()),
         Some("mods") => mods::cmd_mods(paks, &mut args[1..].to_vec()),
+        Some("chars") => chars::cmd_chars(paks, &mut args[1..].to_vec()),
         Some("layer-check") => mods::cmd_layer_check(&mut args[1..].to_vec()),
         Some("same-entries") => mods::cmd_same_entries(&mut args[1..].to_vec()),
         _ => Err(USAGE.to_string()),

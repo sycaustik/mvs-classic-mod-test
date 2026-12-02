@@ -230,7 +230,7 @@ pub fn bind_actors(b: &Bind<'_, '_>, mb: &MontageBind<'_>) -> Result<ActorsOut, 
     let comp_list = |side: &str| -> Vec<&Value> {
         comps.and_then(|c| at(c, side)).and_then(Value::as_obj).map(|o| o.values().collect()).unwrap_or_default()
     };
-    let pawn = pawn_class_of(cx, b.port, b.character_data)?;
+    let pawn = pawn_class_of(cx, &b.port, b.character_data.as_deref())?;
     let pawn_name = short_name(&pawn).to_owned();
     // (by lower case: a package may differ in case from the montage it holds, c016_Special_Dunk_DownSlam_Montage)
     let mut names = Names::default();
@@ -238,11 +238,11 @@ pub fn bind_actors(b: &Bind<'_, '_>, mb: &MontageBind<'_>) -> Result<ActorsOut, 
         names.add_object(&cx.object(&p)?)?;
     }
     // the montages part's montages, raw: the notifies' class names resolve through them
-    for p in montage_packages(cx, b.port) {
+    for p in montage_packages(cx, &b.port) {
         names.add_object(&cx.object(&asset_of(&p))?)?;
     }
     // and the sequences whose notifies spawn an actor (the AnimBP plays them: Pawn_C017's C017_Wall_In)
-    for p in sequence_packages(cx, b.port) {
+    for p in sequence_packages(cx, &b.port) {
         let n = &p[p.rfind('/').map_or(0, |i| i + 1)..];
         let mut any = false;
         for x in arr_of(at(seq_notifies, n)) {

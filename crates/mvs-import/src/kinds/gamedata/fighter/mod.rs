@@ -6,7 +6,7 @@
 use mvs_data::value::from_value;
 use mvs_data::{FighterData, Props, Value};
 
-use crate::fighter_port::{CHARACTER_DATA, FighterPort, fighter_port};
+use crate::fighter_port::{FighterSpec, character_data_in, fighter_spec};
 use crate::kind::{Cx, KindError};
 
 pub mod actors;
@@ -22,26 +22,26 @@ pub mod sub_mesh;
 pub struct Bind<'c, 'a> {
     pub cx: &'c Cx<'a>,
     pub key: String,
-    pub port: &'static FighterPort,
+    pub port: FighterSpec,
     /// The CharacterData package (none for a data-only key).
-    pub character_data: Option<&'static str>,
+    pub character_data: Option<String>,
     pub out: Props,
 }
 
 /// A key's CharacterData package: the playable table's, else the port table's.
-pub fn character_data_of_key(key: &str, port: &'static FighterPort) -> Option<&'static str> {
-    CHARACTER_DATA.iter().find(|(k, _)| *k == key).map(|(_, p)| *p).or(port.character_data)
+pub fn character_data_of_key(cx: &Cx<'_>, key: &str, port: &FighterSpec) -> Option<String> {
+    character_data_in(cx, key).or_else(|| port.character_data.clone())
 }
 
 /// The key's FighterData as the bind leaves it.
 pub fn fighter_data(cx: &Cx<'_>, key: &str) -> Result<FighterData, KindError> {
-    let Some(port) = fighter_port(key) else {
+    let Some(port) = fighter_spec(cx, key) else {
         return Err(KindError::Failed(format!("fighter data {key}: no entry in the port table")));
     };
     let at =
         |part: &'static str| move |e: KindError| KindError::Failed(format!("fighter data {key}, part {part}: {e}"));
-    let mut b =
-        Bind { cx, key: key.to_owned(), port, character_data: character_data_of_key(key, port), out: Props::new() };
+    let character_data = character_data_of_key(cx, key, &port);
+    let mut b = Bind { cx, key: key.to_owned(), port, character_data, out: Props::new() };
     let mb = montages::MontageBind::new(*cx, key);
     body::bind_body(&mut b).map_err(at("body"))?;
     montages::bind_montages(&mut b, &mb).map_err(at("montages"))?;
@@ -51,7 +51,7 @@ pub fn fighter_data(cx: &Cx<'_>, key: &str) -> Result<FighterData, KindError> {
         Some(Value::Obj(s)) => s.keys().cloned().collect(),
         _ => Vec::new(),
     };
-    let paths = paths::bind_paths(cx, key, port, b.character_data, &skin_names).map_err(at("paths"))?;
+    let paths = paths::bind_paths(cx, key, &b.port, b.character_data.as_deref(), &skin_names).map_err(at("paths"))?;
     b.out.insert(
         "paths".into(),
         Value::Obj(Props::from_iter([

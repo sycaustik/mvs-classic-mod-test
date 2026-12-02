@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use mvs_data::fighter::LookMeshes;
 
 use self::draws::{Actor, Draws, SkinMesh, bind_fighter_draws};
-use crate::fighter_port::{CHARACTER_DATA, FIGHTER_PORT, blend_spaces, fighter_port};
+use crate::fighter_port::{FIGHTER_PORT, all_keys_in, blend_spaces, character_data_in, fighter_spec};
 use crate::game::{self, FIGHTER_BIND_VERSION, FIGHTER_KIND_VERSION, GAMEDATA, exported, fighter_entry_path};
 use crate::kind::{Cx, Item, Kind, KindError};
 use crate::kinds::gamedata::blend::{BlendSpacePlayerData, bind_blend_space_players};
@@ -70,9 +70,22 @@ pub fn key_of(path: &str) -> Option<&'static str> {
     FIGHTER_PORT.iter().map(|(k, _)| *k).find(|k| exported(&fighter_entry_path(k)) == path)
 }
 
+/// The key of an entry path in `cx`, also recognizing custom characters in [`Cx::extra_roster`].
+pub fn key_of_in(cx: &Cx<'_>, path: &str) -> Option<String> {
+    if let Some(k) = key_of(path) {
+        return Some(k.to_owned());
+    }
+    cx.extra_roster().fighters.iter().find(|f| exported(&fighter_entry_path(&f.key)) == path).map(|f| f.key.clone())
+}
+
 /// Every key of the port's fighters, in its order.
 pub fn items() -> Vec<Item> {
     FIGHTER_PORT.iter().map(|(k, _)| Item::new(exported(&fighter_entry_path(k)))).collect()
+}
+
+/// Every key of the port's fighters in `cx`, appending any custom characters in [`Cx::extra_roster`].
+pub fn items_in(cx: &Cx<'_>) -> Vec<Item> {
+    all_keys_in(cx).into_iter().map(|k| Item::new(exported(&fighter_entry_path(&k)))).collect()
 }
 
 /// An entry as written: `{key, bindVersion, objectVersion, textVersion, culture, looks, skinSlots, actors,
@@ -80,8 +93,8 @@ pub fn items() -> Vec<Item> {
 /// `skinSlots`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Entry {
-    key: &'static str,
+struct Entry<'a> {
+    key: &'a str,
     bind_version: u64,
     object_version: u32,
     text_version: u64,
@@ -111,22 +124,22 @@ impl Kind for Fighter {
         "application/json"
     }
 
-    /// [`items`].
-    fn list(&self, _: &Cx<'_>) -> Result<Vec<Item>, KindError> {
-        Ok(items())
+    /// [`items_in`].
+    fn list(&self, cx: &Cx<'_>) -> Result<Vec<Item>, KindError> {
+        Ok(items_in(cx))
     }
 
     fn build(&self, cx: &Cx<'_>, item: &Item) -> Result<Vec<u8>, KindError> {
-        let key = key_of(&item.path)
+        let key = key_of_in(cx, &item.path)
             .ok_or_else(|| KindError::NotFound(format!("fighter_import: no key for {}", item.path)))?;
         let chars = game::chars(cx)?;
-        let port =
-            fighter_port(key).ok_or_else(|| KindError::NotFound(format!("fighter {key}: not in the port table")))?;
-        let character_data = CHARACTER_DATA.iter().find(|(k, _)| *k == key).map(|(_, p)| *p).or(port.character_data);
+        let port = fighter_spec(cx, &key)
+            .ok_or_else(|| KindError::NotFound(format!("fighter {key}: not in the port table")))?;
+        let character_data = character_data_in(cx, &key).or_else(|| port.character_data.clone());
         let Draws { looks, skin_slots, actors } =
-            bind_fighter_draws(cx, key, port, character_data, &chars.get(key)?.fighter)?;
+            bind_fighter_draws(cx, &key, &port, character_data.as_deref(), &chars.get(&key)?.fighter)?;
         let entry = Entry {
-            key,
+            key: &key,
             bind_version: FIGHTER_BIND_VERSION,
             object_version: OBJECT_KIND_VERSION,
             text_version: TEXT_KIND_VERSION,
@@ -134,7 +147,7 @@ impl Kind for Fighter {
             looks,
             skin_slots,
             actors,
-            blend_spaces: bind_blend_space_players(cx, blend_spaces(key))?,
+            blend_spaces: bind_blend_space_players(cx, blend_spaces(&key))?,
         };
         crate::json::to_vec(&entry).map_err(|e| KindError::Failed(format!("fighter {key}: {e}")))
     }

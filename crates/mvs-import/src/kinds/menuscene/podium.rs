@@ -26,7 +26,7 @@ use super::util::{
     AObj, Level, Obj, Props, Scope, arr, asset_name, chain_of, class_inner, class_name, class_of, dig, fail, inner_at,
     inner_list, num, num_or, over_props, rot, short_of, str_of, truthy, vec,
 };
-use crate::fighter_port::CHARACTERS;
+use crate::fighter_port::roster_keys_in;
 use crate::json::Json;
 use crate::kind::KindError;
 
@@ -599,7 +599,7 @@ pub fn bind_podium(scope: &Scope<'_, '_>) -> Result<PodiumScene, KindError> {
     let preview_cls = scope.load(PREVIEW_CLASS)?;
     let mesh_yaw = num(dig(class_inner(&preview_cls, "SkeletalMesh_GEN_VARIABLE")?.get("RelativeRotation"), &["Yaw"]))
         .ok_or_else(|| fail("BP_CharacterPreview: no mesh yaw"))?;
-    let all = CHARACTERS.iter().map(|k| character_skins(scope, k)).collect::<Result<Vec<_>, _>>()?;
+    let all = roster_keys_in(scope.cx).iter().map(|k| character_skins(scope, k)).collect::<Result<Vec<_>, _>>()?;
     let mut sequence = geo_sequence(scope)?;
     sequence.events.insert("2v2".into(), events(scope, "Seq_WinnerIntro_2v2")?);
     sequence.events.insert("FFA".into(), events(scope, "Seq_WinnerIntro_FFA")?);

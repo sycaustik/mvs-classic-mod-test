@@ -22,7 +22,7 @@ use super::sockets::{SocketInput, socket_shapes};
 use super::{
     ActorBindInput, BoneBoxInput, BoneBoxes, BoxBindInput, BoxClip, export_name, get, num_or, pkg_of, truthy, vec_of,
 };
-use crate::fighter_port::{asset_of, fighter_port};
+use crate::fighter_port::{asset_of, fighter_spec};
 use crate::kind::{Cx, KindError};
 use crate::kinds::mesh;
 
@@ -329,14 +329,14 @@ pub fn com_shared(fd: &FighterData, clips: &[String]) -> Result<IndexMap<String,
 /// taunt nunchucks) is left out; a second package of one name with the same properties (Taz's
 /// Attack_Special_Up_Grab_Cooldown in Specials/Air and Specials/Ground) is the first's.
 fn clip_list(cx: &Cx<'_>, key: &str, fd: &FighterData, skeleton: &str) -> Result<Vec<BoxClip>, KindError> {
-    let Some(port) = fighter_port(key) else { return fail(format!("{key}: no FIGHTER_PORT entry")) };
-    let root = port.folder;
+    let Some(port) = fighter_spec(cx, key) else { return fail(format!("{key}: no FIGHTER_PORT entry")) };
+    let root = port.folder.as_str();
     let all = cx.catalog.list_packages(root, true, Some(ANIM_SEQUENCE));
     let rel = |p: &str| p.get(root.len() + 1..).unwrap_or("").to_owned();
-    let skip = port.anim_skip.unwrap_or(&[]);
+    let skip: &[String] = port.anim_skip.as_deref().unwrap_or(&[]);
     let skipped = |p: &str| {
         let r = rel(p);
-        skip.iter().any(|s| r == *s || (s.ends_with('/') && r.starts_with(s)))
+        skip.iter().any(|s| r == *s || (s.ends_with('/') && r.starts_with(s.as_str())))
     };
     // The packages of the folders `dirs`, each with its sort key.
     let files = |dirs: &[&str]| -> Vec<(String, String)> {
@@ -367,9 +367,14 @@ fn clip_list(cx: &Cx<'_>, key: &str, fd: &FighterData, skeleton: &str) -> Result
             }
         }
     }
-    let main = files(port.anim_dirs.unwrap_or(&["Animations"]));
-    let extra = match port.box_dirs {
-        Some(d) if !d.is_empty() => files(d),
+    let main_dirs: Vec<&str> =
+        port.anim_dirs.as_ref().map_or_else(|| vec!["Animations"], |d| d.iter().map(String::as_str).collect());
+    let main = files(&main_dirs);
+    let extra = match &port.box_dirs {
+        Some(d) if !d.is_empty() => {
+            let dirs: Vec<&str> = d.iter().map(String::as_str).collect();
+            files(&dirs)
+        }
         _ => Vec::new(),
     };
     let skel = pkg_of(skeleton).to_lowercase();

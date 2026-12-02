@@ -29,7 +29,7 @@ use super::tables::{
     BASE_SYSTEMS, COMPONENT_FOR, COMPONENT_MATERIALS, COMPONENT_MESHES, DECALS, NOT_FOLDER, PERK_FOR, PERK_ONLY,
     SCREEN_SYSTEMS, SPAWNED_FOR,
 };
-use crate::fighter_port::FIGHTER_PORT;
+use crate::fighter_port::{all_keys_in, fighter_spec};
 use crate::game::{BANNER, MENUSCENE, SCENERY, chars, system_name};
 use crate::json::{Json, props_json};
 use crate::kind::{Cx, KindError};
@@ -325,10 +325,12 @@ pub fn bind_index(
             }
         }
     }
-    let keys: Vec<&'static str> = FIGHTER_PORT.iter().map(|(k, _)| *k).collect();
+    let keys: Vec<String> = all_keys_in(cx);
+    let specs: Vec<(String, crate::fighter_port::FighterSpec)> =
+        keys.iter().filter_map(|k| Some((k.clone(), fighter_spec(cx, k)?))).collect();
     let companions: IndexSet<&str> =
-        FIGHTER_PORT.iter().filter(|(_, p)| p.companion_of.is_some()).map(|(k, _)| *k).collect();
-    let folders: IndexMap<&str, String> = FIGHTER_PORT.iter().map(|(k, p)| (*k, format!("{}/", p.folder))).collect();
+        specs.iter().filter(|(_, p)| p.companion_of.is_some()).map(|(k, _)| k.as_str()).collect();
+    let folders: IndexMap<&str, String> = specs.iter().map(|(k, p)| (k.as_str(), format!("{}/", p.folder))).collect();
     // (each RingOutVfxData's ParticleEffectData systems, by system name)
     let mut ring_outs: IndexMap<String, IndexSet<String>> = IndexMap::new();
     for (name, props) in offered(cx, RINGOUT_DIR, RINGOUT_DATA, false)? {
@@ -345,7 +347,7 @@ pub fn bind_index(
     let all = chars(cx)?;
     let mut values: IndexMap<&str, IndexSet<String>> = IndexMap::new();
     for k in &keys {
-        values.insert(k, values_of(&all.get(k)?.fighter, Some("tauntTable"))?);
+        values.insert(k.as_str(), values_of(&all.get(k)?.fighter, Some("tauntTable"))?);
     }
     // (the same for the items part's data, owner 'items': what a match with random items can show)
     let item_values = values_of(&all.items, None)?;
@@ -354,8 +356,8 @@ pub fn bind_index(
             return Vec::new();
         }
         keys.iter()
-            .filter(|f| !companions.contains(*f) && p.starts_with(folders[*f].as_str()))
-            .map(|f| (*f).to_owned())
+            .filter(|f| !companions.contains(f.as_str()) && p.starts_with(folders[f.as_str()].as_str()))
+            .cloned()
             .collect()
     };
     let system_owners = |p: &str| -> Result<Vec<String>, KindError> {
@@ -374,7 +376,7 @@ pub fn bind_index(
         }
         // the name as a value, not as a key: a component may be called after a system and hold another one
         let named: Vec<String> =
-            keys.iter().filter(|f| values[**f].contains(name)).map(|f| (*f).to_owned()).chain(items).collect();
+            keys.iter().filter(|f| values[f.as_str()].contains(name)).cloned().chain(items).collect();
         let perk_for = strings(lookup(PERK_FOR, name));
         let assets: Vec<String> =
             stickers_of.into_iter().chain(ring_outs.get(name).into_iter().flatten().cloned()).collect();
