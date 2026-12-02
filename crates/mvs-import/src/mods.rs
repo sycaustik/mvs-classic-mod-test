@@ -193,7 +193,9 @@ pub fn apply_mods(
     write_layer(&layer, &manifest)?;
     clean_store(&layer, Some(&manifest.as_manifest()), &|_| false)?;
     let text = serde_json::to_vec_pretty(&report).map_err(|e| ImportError::Kinds(format!("the report: {e}")))?;
-    write_synced(&layer.join(REPORT), &text)?;
+    let report_tmp = layer.join(format!("{REPORT}.tmp"));
+    write_synced(&report_tmp, &text)?;
+    mvs_store::manage::rename_retry(&report_tmp, &layer.join(REPORT))?;
     Ok(report)
 }
 
@@ -207,15 +209,72 @@ pub fn mods_over(beta: &Arc<PakSet>, mods: &[PathBuf]) -> Result<(Arc<PakSet>, O
     Ok((view.paks, view.overlay))
 }
 
-/// Deletes the layer of the store in `dir` under the store's lock (no mods: the store is the beta's alone).
-fn clear_layer(dir: &Path) -> Result<(), ImportError> {
-    let _lock = StoreLock::take(dir)?;
-    let layer = layer_dir(dir);
-    match std::fs::remove_dir_all(&layer) {
+/// Whether the store in `dir` currently has an active mod layer manifest.
+pub fn has_layer(dir: &Path) -> bool {
+    layer_dir(dir).join(mvs_store::layer::LAYER_MANIFEST).is_file()
+}
+
+/// Removes `file` when present; ignores missing files and files still held open on Windows (`sweep_layer` removes
+/// them once the store closes).
+fn remove_optional(file: &Path) -> Result<(), ImportError> {
+    match std::fs::remove_file(file) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(ImportError::Io(layer, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32) => Ok(()),
+        Err(e) => Err(ImportError::Io(file.to_path_buf(), e)),
     }
+}
+
+/// Deletes the layer of the store in `dir` under the store's lock (no mods: the store is the beta's alone). Removes
+/// the manifest and report first and tolerates packs still held open by a live game on Windows until [`sweep_layer`]
+/// runs after the store closes.
+pub fn clear_layer(dir: &Path) -> Result<(), ImportError> {
+    let _lock = StoreLock::take(dir)?;
+    let layer = layer_dir(dir);
+    if !layer.exists() {
+        return Ok(());
+    }
+    for name in [
+        mvs_store::layer::LAYER_MANIFEST,
+        &format!("{}.tmp", mvs_store::layer::LAYER_MANIFEST),
+        REPORT,
+        &format!("{REPORT}.tmp"),
+    ] {
+        let p = layer.join(name);
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ImportError::Io(p, e)),
+        }
+    }
+    clean_store(&layer, None, &|_| false)?;
+    // (remove the folder when empty; on Windows a pack still open in the running game leaves it until sweep_layer)
+    let _ = std::fs::remove_dir(&layer);
+    Ok(())
+}
+
+/// Cleans unreferenced packs left in the mod layer of `dir` after a live game closes its store (and removes the layer
+/// folder when no manifest stays).
+pub fn sweep_layer(dir: &Path) -> Result<(), ImportError> {
+    let _lock = StoreLock::take(dir)?;
+    let layer = layer_dir(dir);
+    if !layer.is_dir() {
+        return Ok(());
+    }
+    match read_layer(&layer) {
+        Ok(Some(m)) => {
+            clean_store(&layer, Some(&m.as_manifest()), &|_| false)?;
+        }
+        Ok(None) => {
+            for name in [REPORT, &format!("{REPORT}.tmp"), &format!("{}.tmp", mvs_store::layer::LAYER_MANIFEST)] {
+                remove_optional(&layer.join(name))?;
+            }
+            clean_store(&layer, None, &|_| false)?;
+            let _ = std::fs::remove_dir(&layer);
+        }
+        Err(_) => {}
+    }
+    Ok(())
 }
 
 /// The manifest's line of a mod.
@@ -427,7 +486,7 @@ fn fighter_names(dir: &Path, base: &Manifest) -> IndexMap<String, String> {
 pub fn mods_current(store: &Path, mods: &[PathBuf]) -> bool {
     let layer = layer_dir(store);
     if mods.is_empty() {
-        return !layer.exists();
+        return !has_layer(store);
     }
     let (Ok(Some(l)), Ok(Some(base))) = (read_layer(&layer), read_manifest(store)) else { return false };
     if !l.current_for(&base) || l.mods.len() != mods.len() {

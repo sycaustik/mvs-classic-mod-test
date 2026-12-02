@@ -113,13 +113,36 @@ fn no_mods_delete_the_layer() {
     store_with_layer(&dir, std::slice::from_ref(&m));
     std::fs::write(layer_dir(&dir).join("fighter@1-a.pack"), b"pack").unwrap();
     assert!(layer_dir(&dir).is_dir());
+    assert!(has_layer(&dir));
     clear_layer(&dir).unwrap();
+    assert!(!has_layer(&dir));
     assert!(!layer_dir(&dir).exists());
     assert!(mods_current(&dir, &[]));
     // the base stays
     assert!(read_manifest(&dir).unwrap().is_some());
     // no layer to delete
     clear_layer(&dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn sweep_layer_removes_orphaned_packs() {
+    let dir = tmp("sweep");
+    let m = dir.join("x_P.pak");
+    std::fs::write(&m, b"mod").unwrap();
+    store_with_layer(&dir, std::slice::from_ref(&m));
+    let layer = layer_dir(&dir);
+    let orphan = layer.join("fighter@1-old.pack");
+    std::fs::write(&orphan, b"old").unwrap();
+    sweep_layer(&dir).unwrap();
+    assert!(!orphan.exists());
+    assert!(has_layer(&dir));
+    // without a manifest, sweep removes any leftover pack and the folder itself
+    std::fs::remove_file(layer.join(mvs_store::layer::LAYER_MANIFEST)).unwrap();
+    std::fs::write(&orphan, b"leftover").unwrap();
+    assert!(mods_current(&dir, &[]));
+    sweep_layer(&dir).unwrap();
+    assert!(!layer.exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
