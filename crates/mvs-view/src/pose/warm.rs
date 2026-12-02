@@ -7,7 +7,7 @@ use indexmap::IndexSet;
 use mvs_sim::World;
 
 use super::ViewPoser;
-use crate::chars::render_of;
+use crate::chars::render_of_data;
 use crate::frame::WarmMesh;
 use crate::skins::{self, ARMOR_OVERLAY, ARMOR_OVERLAY_LOCAL, Skin};
 
@@ -35,7 +35,7 @@ impl ViewPoser {
                 if let Some(dr) = self.draws.get(k.as_str()) {
                     skins.extend(skins::skin_of(&cd.fighter, dr, None).ok().map(|s| (k.as_str(), s)));
                 }
-                for m in render_of(k).minions {
+                for m in render_of_data(k, cd.custom.as_ref()).minions {
                     let (Some(md), Some(dr)) = (w.data.chars.get(m.key), self.draws.get(m.key)) else { continue };
                     skins.extend((m.skin)(&md.fighter, dr).ok().map(|s| (m.key, s)));
                 }

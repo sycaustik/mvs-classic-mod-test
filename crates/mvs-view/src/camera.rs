@@ -1019,7 +1019,7 @@ impl MatchCamera {
 // no sphere, so the match goes on.
 fn tracker_z(w: &World, f: FighterId) -> Option<f64> {
     let ch = w.names.str(w.fighter(f).ch);
-    let name = crate::chars::render_of(ch).camera_tracker?;
+    let name = crate::chars::render_of_world(w, ch).camera_tracker?;
     let z = (|| {
         let c = w.char_data(f).fighter.components.pawn.get(name)?;
         c.p.as_obj()?.get("RelativeLocation")?.as_obj()?.get("Z")?.as_f64()

@@ -11,7 +11,7 @@ use mvs_sim::names::Names;
 
 use crate::anim::Clips;
 use crate::blend::BlendSpaces;
-use crate::chars::{PreviewOf, PreviewStep, render_of};
+use crate::chars::{PreviewOf, PreviewStep, render_of_data};
 use crate::frame::{FighterPose, M4};
 use crate::math::{self, Mat4};
 use crate::mesh::MeshInfo;
@@ -88,7 +88,7 @@ impl PreviewView {
         }
         let fmt = |why: String| Error::Format { what: format!("preview {key}"), why };
         let cd = mvs_data::char_data(store, key).map_err(|e| fmt(e.to_string()))?;
-        let render = render_of(key);
+        let render = render_of_data(key, cd.custom.as_ref());
         let blend = match render.blend_spaces {
             Some(t) => BlendSpaces::bind(store, key, t)?,
             None => BlendSpaces::default(),

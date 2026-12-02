@@ -350,11 +350,30 @@ pub(crate) static RULES: [&[(&str, MeshRule)]; 23] = [
     gizmo::RULES,
 ];
 
-/// `renderOf`: a character's entry. A key with no module stops here.
+/// `renderOf`: a character's entry, or [`CharRender::GENERIC`] for a custom character with no module of its own.
 pub(crate) fn render_of(key: &str) -> &'static CharRender {
-    match ENTRIES.iter().find(|(k, _)| *k == key) {
-        Some((_, r)) => r,
-        None => panic!("no render entry for the character {key} (mvs-view chars/)"),
+    ENTRIES.iter().find(|(k, _)| *k == key).map_or(&CharRender::GENERIC, |(_, r)| r)
+}
+
+/// A character's render entry, honoring optional `custom.base_render` delegation when `key` has no module of its own.
+pub(crate) fn render_of_data(key: &str, custom: Option<&mvs_data::CustomCharMeta>) -> &'static CharRender {
+    if let Some((_, r)) = ENTRIES.iter().find(|(k, _)| *k == key) {
+        return r;
+    }
+    if let Some(base) = custom.and_then(|m| m.base_render.as_deref()) {
+        return render_of(base);
+    }
+    &CharRender::GENERIC
+}
+
+/// A character's render entry resolved from `w.data.chars`, honoring `CustomCharMeta::base_render`.
+pub(crate) fn render_of_world(w: &World, key: &str) -> &'static CharRender {
+    render_of_data(key, w.data.chars.get(key).and_then(|c| c.custom.as_ref()))
+}
+
+impl std::fmt::Debug for CharRender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CharRender").field("turns", &self.turns).finish_non_exhaustive()
     }
 }
 
@@ -366,4 +385,37 @@ pub(crate) fn held_items() -> impl Iterator<Item = &'static HeldItem> {
 /// Whether `cls` is a class some entry draws in a holder's hand (HELD_ITEMS.has).
 pub(crate) fn is_held_item(cls: &str) -> bool {
     held_items().any(|h| h.cls == cls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mvs_data::CustomCharMeta;
+
+    #[test]
+    fn render_of_resolves_vanilla_generic_and_delegated_custom() {
+        let shaggy_r = render_of("shaggy");
+        assert_eq!(shaggy_r.rage_shirt, shaggy::RENDER.rage_shirt);
+        assert!(shaggy_r.rage_shirt.is_some());
+        assert!(!shaggy_r.held_items.is_empty());
+
+        let unknown = render_of("marceline_test");
+        assert!(unknown.rage_shirt.is_none());
+        assert!(unknown.held_items.is_empty());
+
+        let generic = CustomCharMeta::default();
+        let gen_r = render_of_data("marceline_test", Some(&generic));
+        assert!(gen_r.rage_shirt.is_none());
+        assert!(gen_r.held_items.is_empty());
+
+        let delegated = CustomCharMeta { base_render: Some("shaggy".into()), ..CustomCharMeta::default() };
+        let del_r = render_of_data("custom_shaggy", Some(&delegated));
+        assert_eq!(del_r.rage_shirt, shaggy::RENDER.rage_shirt);
+        assert_eq!(del_r.held_items.len(), shaggy::RENDER.held_items.len());
+
+        let missing = CustomCharMeta { base_render: Some("nonexistent".into()), ..CustomCharMeta::default() };
+        let miss_r = render_of_data("custom_missing", Some(&missing));
+        assert!(miss_r.rage_shirt.is_none());
+        assert!(miss_r.held_items.is_empty());
+    }
 }

@@ -15,7 +15,9 @@ use mvs_sim::{Event, World};
 use crate::actors::{ActorHost, ActorViews, FighterBones, StaticModel};
 use crate::anim::{Clips, HeadScaleStep, Rig};
 use crate::blend::BlendSpaces;
-use crate::chars::{self, CharRender, MinionView, PawnActor, PawnCx, PoseHook, PoseOf, SANDWICH, render_of};
+use crate::chars::{
+    self, CharRender, MinionView, PawnActor, PawnCx, PoseHook, PoseOf, SANDWICH, render_of_data, render_of_world,
+};
 use crate::frame::{ActorPose, FighterPose, MaterialRef, MeshPose, SecondKind};
 use crate::ghost::{self, Ghost};
 use crate::heart_skin;
@@ -144,6 +146,7 @@ pub(crate) struct Rec {
     pub(crate) fid: FighterId,
     pub(crate) id: i32,
     pub(crate) key: String,
+    pub(crate) render: &'static CharRender,
     pub(crate) skin: Skin,
     pub(crate) view: CharView,
     pub(crate) colour: FighterColour,
@@ -722,7 +725,7 @@ impl ViewPoser {
         p.seconds = Seconds::new(&mut p, store, world)?;
         // the minion views of the fighters' modules (made with the match, hidden until a minion lives)
         for f in world.all_ids() {
-            for m in render_of(world.names.str(world.fighter(f).ch)).minions {
+            for m in render_of_world(world, world.names.str(world.fighter(f).ch)).minions {
                 if !world.data.chars.contains_key(m.key) {
                     eprintln!("warning: the match holds no {} (a minion's character): its view is not drawn", m.key);
                     continue;
@@ -834,7 +837,7 @@ impl ViewPoser {
             return Ok(());
         }
         let mut rec = self.make_rec(store, w, f, &key, skin, colour, None)?;
-        if let Some(c) = render_of(&key).components {
+        if let Some(c) = rec.render.components {
             (c.make)(&mut rec, w, &self.clips[&key], &self.draws[&key], &self.meshes);
         }
         for (h, k) in chars::held_items().zip(&item_keys) {
@@ -857,7 +860,7 @@ impl ViewPoser {
     /// Character `key`'s clips (with its entry's blend spaces' clips), draws and actor meshes, once a match.
     fn load_char(&mut self, store: &mvs_store::Store, w: &World, key: &str) -> Result<()> {
         if !self.clips.contains_key(key) {
-            let render = render_of(key);
+            let render = render_of_world(w, key);
             let blend = match render.blend_spaces {
                 Some(t) => BlendSpaces::bind(store, key, t)?,
                 None => BlendSpaces::default(),
@@ -903,7 +906,7 @@ impl ViewPoser {
             }
         }
         // (the meshes its actors' graphs set that no SCS component holds: the entry's actor_meshes)
-        for n in render_of(key).actor_meshes {
+        for n in render_of_data(key, cd.custom.as_ref()).actor_meshes {
             let Some(path) = cd.fighter.paths.meshes.get(*n) else {
                 eprintln!("warning: {key}: actor mesh {n} is not among the character's mesh paths");
                 continue;
@@ -983,6 +986,7 @@ impl ViewPoser {
             fid: f,
             id: w.fighter(f).id,
             key: key.to_owned(),
+            render: &CharRender::GENERIC,
             flash: Vec::new(),
             skin,
             view,
@@ -1072,8 +1076,9 @@ impl ViewPoser {
     ) -> Result<Rec> {
         let fi = w.fighter(f);
         let key = key.to_owned();
-        let render: &CharRender = if minion.is_some() { &CharRender::GENERIC } else { render_of(&key) };
         let cd = &w.data.chars[&key];
+        let render: &CharRender =
+            if minion.is_some() { &CharRender::GENERIC } else { render_of_data(&key, cd.custom.as_ref()) };
         self.load_char(store, w, &key)?;
         if minion.is_none() {
             self.load_skin_props(store, cd, &skin.name)?;
@@ -1183,7 +1188,7 @@ impl ViewPoser {
                 hide_minion(r);
                 continue;
             }
-            if let Some(reset) = render_of(&r.key).components.and_then(|c| c.reset) {
+            if let Some(reset) = r.render.components.and_then(|c| c.reset) {
                 reset(r);
             }
         }
@@ -1244,7 +1249,7 @@ impl ViewPoser {
         actors.append(&mut minions);
         // the pawns' own actors, on the bones just presented (a minion's view has none)
         for r in recs.iter_mut().filter(|r| r.minion.is_none()) {
-            let Some(make) = render_of(&r.key).pawn_actors else { continue };
+            let Some(make) = r.render.pawn_actors else { continue };
             let list = r.pawn.get_or_insert_with(|| make(&host, world, r.fid));
             let fi = world.fighter(r.fid);
             let cx = PawnCx {
@@ -1419,7 +1424,7 @@ impl ViewPoser {
             }
             let store = self.store.clone();
             let made = self.add(&store, w, f, None).and_then(|()| {
-                for m in render_of(w.names.str(w.fighter(f).ch)).minions {
+                for m in render_of_world(w, w.names.str(w.fighter(f).ch)).minions {
                     if w.data.chars.contains_key(m.key) {
                         self.add(&store, w, f, Some(m))?;
                     }
@@ -1580,7 +1585,7 @@ impl ViewPoser {
     /// meshes).
     fn place_components(&mut self, w: &World) {
         for r in &mut self.recs {
-            if let Some(c) = render_of(&r.key).components {
+            if let Some(c) = r.render.components {
                 (c.place)(r, w);
             }
         }
@@ -2475,6 +2480,7 @@ pub(crate) fn build_rec(m: RecMake<'_>, clips: &mut Clips, blend: &BlendSpaces, 
         fid,
         id,
         key: key.clone(),
+        render,
         flash: draws.skinned(&skin.name),
         skin,
         view,
