@@ -143,13 +143,14 @@ pub fn convert_relaunch_character_assets(
                 continue;
             }
         };
-        let hdr = match ZenPackageHeader::parse(&raw) {
+        let mut hdr = match ZenPackageHeader::parse(&raw) {
             Ok(h) => h,
             Err(e) => {
                 out.report.warnings.push(format!("{path}: ZenPackage header parse failed: {e}"));
                 continue;
             }
         };
+        hdr.populate_imported_packages(package_id, set);
         out.report.scanned_packages += 1;
 
         let cx = PropContext {

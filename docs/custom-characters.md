@@ -68,17 +68,20 @@ or `mvs --inspect-relaunch`:
 
 ```sh
 mvs --inspect-relaunch "C:\Program Files (x86)\Steam\steamapps\common\MultiVersus" --out scan.txt
+mvs --inspect-relaunch "C:\Program Files (x86)\Steam\steamapps\common\MultiVersus" --filter c031 --probe-assets --out probe.txt
 mvs-import inspect-relaunch "C:\Program Files (x86)\Steam\steamapps\common\MultiVersus" --filter marceline --classes
 ```
 
 When containers are AES-encrypted and no `--aes-key` / `--aes-key-file` / `MVS_RELAUNCH_AES_KEY` is given, the
 inspector scans your local `MultiVersus-Win64-Shipping.exe` beside the paks folder and cryptographically verifies any
 recovered key against the `.utoc` directory index. Oodle-compressed blocks are decoded out of the box with pure-Rust
-`oozextract` (or an optional player-supplied `--oodle <oo2core_path>`).
+`oozextract` (or an optional player-supplied `--oodle <oo2core_path>`). Unversioned UE5 property schemas are extracted
+automatically in memory from the UHT reflection tables in the player's local `MultiVersus-Win64-Shipping.exe` (or from
+an optional `--usmap <file>`), requiring no external modding tools.
 
 The UE5 asset conversion pipeline (`mvs-iostore` + `mvs-import::relaunch`) decodes UE5 Zen Packages (unversioned
-`.usmap` and tagged properties, LWC double-precision transforms/bounds, and IoStore `.ubulk`/`.uptnl` bulk chunks) and
-converts:
+and tagged properties, LWC double-precision transforms/bounds, `FIoContainerHeader` cross-package imports, and IoStore
+`.ubulk`/`.uptnl` bulk chunks) and converts:
 
 - `UTexture2D` / `UTextureCube` → MVS Classic `MVTX`
 - `USkeleton` → MVS Classic `skeleton` JSON
