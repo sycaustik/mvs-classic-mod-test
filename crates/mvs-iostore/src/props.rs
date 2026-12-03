@@ -535,8 +535,8 @@ fn read_struct_value(r: &mut Reader<'_>, struct_name: &str, cx: &PropContext<'_>
             m.insert("IsValid".into(), UeValue::Bool(valid));
             Ok(UeValue::Struct(m))
         }
-        "Box2D" | "Box2f" => {
-            let dbl = d && struct_name == "Box2D";
+        "Box2D" | "Box2f" | "Box2d" => {
+            let dbl = struct_name == "Box2d" || (d && struct_name == "Box2D");
             let min = read_struct_value(r, if dbl { "Vector2d" } else { "Vector2f" }, cx, depth + 1)?;
             let max = read_struct_value(r, if dbl { "Vector2d" } else { "Vector2f" }, cx, depth + 1)?;
             let valid = r.bool_u8()?;
@@ -546,20 +546,39 @@ fn read_struct_value(r: &mut Reader<'_>, struct_name: &str, cx: &PropContext<'_>
             m.insert("IsValid".into(), UeValue::Bool(valid));
             Ok(UeValue::Struct(m))
         }
-        "IntPoint" => {
+        "IntPoint" | "Int32Point" => {
             let mut m = IndexMap::new();
             m.insert("X".into(), UeValue::Int(i64::from(r.i32()?)));
             m.insert("Y".into(), UeValue::Int(i64::from(r.i32()?)));
             Ok(UeValue::Struct(m))
         }
-        "IntVector" => {
+        "UintPoint" | "Uint32Point" => {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), UeValue::UInt(u64::from(r.u32()?)));
+            m.insert("Y".into(), UeValue::UInt(u64::from(r.u32()?)));
+            Ok(UeValue::Struct(m))
+        }
+        "Int64Point" => {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), UeValue::Int(r.i64()?));
+            m.insert("Y".into(), UeValue::Int(r.i64()?));
+            Ok(UeValue::Struct(m))
+        }
+        "IntVector" | "Int32Vector" => {
             let mut m = IndexMap::new();
             m.insert("X".into(), UeValue::Int(i64::from(r.i32()?)));
             m.insert("Y".into(), UeValue::Int(i64::from(r.i32()?)));
             m.insert("Z".into(), UeValue::Int(i64::from(r.i32()?)));
             Ok(UeValue::Struct(m))
         }
-        "IntVector4" => {
+        "UintVector" | "Uint32Vector" => {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), UeValue::UInt(u64::from(r.u32()?)));
+            m.insert("Y".into(), UeValue::UInt(u64::from(r.u32()?)));
+            m.insert("Z".into(), UeValue::UInt(u64::from(r.u32()?)));
+            Ok(UeValue::Struct(m))
+        }
+        "IntVector4" | "Int32Vector4" => {
             let mut m = IndexMap::new();
             m.insert("X".into(), UeValue::Int(i64::from(r.i32()?)));
             m.insert("Y".into(), UeValue::Int(i64::from(r.i32()?)));
@@ -567,8 +586,44 @@ fn read_struct_value(r: &mut Reader<'_>, struct_name: &str, cx: &PropContext<'_>
             m.insert("W".into(), UeValue::Int(i64::from(r.i32()?)));
             Ok(UeValue::Struct(m))
         }
+        "UintVector4" | "Uint32Vector4" => {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), UeValue::UInt(u64::from(r.u32()?)));
+            m.insert("Y".into(), UeValue::UInt(u64::from(r.u32()?)));
+            m.insert("Z".into(), UeValue::UInt(u64::from(r.u32()?)));
+            m.insert("W".into(), UeValue::UInt(u64::from(r.u32()?)));
+            Ok(UeValue::Struct(m))
+        }
+        "TwoVectors" => {
+            let v1 = read_struct_value(r, "Vector", cx, depth + 1)?;
+            let v2 = read_struct_value(r, "Vector", cx, depth + 1)?;
+            let mut m = IndexMap::new();
+            m.insert("v1".into(), v1);
+            m.insert("v2".into(), v2);
+            Ok(UeValue::Struct(m))
+        }
+        "Matrix" | "Matrix44f" | "Matrix44d" => {
+            let dbl = struct_name == "Matrix44d" || (d && struct_name == "Matrix");
+            let mut vals = Vec::with_capacity(16);
+            for _ in 0..16 {
+                vals.push(read_scalar(r, dbl)?);
+            }
+            Ok(UeValue::Array(vals))
+        }
         "DateTime" | "Timespan" => Ok(UeValue::Int(r.i64()?)),
         "FrameNumber" => Ok(UeValue::Int(i64::from(r.i32()?))),
+        "NavAgentSelector" => Ok(UeValue::UInt(u64::from(r.u32()?))),
+        "SmartName" => {
+            let display = read_fname(r, cx)?;
+            let mut m = IndexMap::new();
+            m.insert("DisplayName".into(), UeValue::Name(display));
+            Ok(UeValue::Struct(m))
+        }
+        "TopLevelAssetPath" => {
+            let pkg = read_fname(r, cx)?;
+            let asset = read_fname(r, cx)?;
+            Ok(UeValue::SoftObject { package: pkg, asset, sub_path: String::new() })
+        }
         "GameplayTag" => Ok(UeValue::Name(read_fname(r, cx)?)),
         "GameplayTagContainer" => {
             let count = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative tag count".into()))?;
@@ -601,6 +656,45 @@ fn read_struct_value(r: &mut Reader<'_>, struct_name: &str, cx: &PropContext<'_>
             let mut m = IndexMap::new();
             m.insert("bCooked".into(), UeValue::Bool(cooked));
             m.insert("Default".into(), UeValue::Bool(val));
+            Ok(UeValue::Struct(m))
+        }
+        "PerPlatformFrameRate" => {
+            let cooked = r.bool_u8()?;
+            let num = r.i32()?;
+            let den = r.i32()?;
+            let mut fr = IndexMap::new();
+            fr.insert("Numerator".into(), UeValue::Int(i64::from(num)));
+            fr.insert("Denominator".into(), UeValue::Int(i64::from(den)));
+            let mut m = IndexMap::new();
+            m.insert("bCooked".into(), UeValue::Bool(cooked));
+            m.insert("Default".into(), UeValue::Struct(fr));
+            Ok(UeValue::Struct(m))
+        }
+        "SkeletalMeshSamplingLODBuiltData" => {
+            // FSkeletalMeshAreaWeightedTriangleSampler: Prob(TArray<f32>), Alias(TArray<i32>), TotalWeight(f32)
+            let p_n = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative sampler Prob".into()))?;
+            r.skip(p_n.checked_mul(4).ok_or_else(|| IoStoreError::Format("sampler Prob overflow".into()))?)?;
+            let a_n = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative sampler Alias".into()))?;
+            r.skip(a_n.checked_mul(4).ok_or_else(|| IoStoreError::Format("sampler Alias overflow".into()))?)?;
+            let total_weight = r.f32()?;
+            let mut m = IndexMap::new();
+            m.insert("TotalWeight".into(), UeValue::Float(total_weight));
+            Ok(UeValue::Struct(m))
+        }
+        "SkeletalMeshSamplingRegionBuiltData" => {
+            let t_n = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative region tris".into()))?;
+            r.skip(t_n.checked_mul(4).ok_or_else(|| IoStoreError::Format("region tris overflow".into()))?)?;
+            let b_n = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative region bones".into()))?;
+            r.skip(b_n.checked_mul(4).ok_or_else(|| IoStoreError::Format("region bones overflow".into()))?)?;
+            let p_n = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative region Prob".into()))?;
+            r.skip(p_n.checked_mul(4).ok_or_else(|| IoStoreError::Format("region Prob overflow".into()))?)?;
+            let a_n = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative region Alias".into()))?;
+            r.skip(a_n.checked_mul(4).ok_or_else(|| IoStoreError::Format("region Alias overflow".into()))?)?;
+            let total_weight = r.f32()?;
+            let v_n = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative region verts".into()))?;
+            r.skip(v_n.checked_mul(4).ok_or_else(|| IoStoreError::Format("region verts overflow".into()))?)?;
+            let mut m = IndexMap::new();
+            m.insert("TotalWeight".into(), UeValue::Float(total_weight));
             Ok(UeValue::Struct(m))
         }
         "RichCurveKey" => {

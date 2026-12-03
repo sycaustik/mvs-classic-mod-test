@@ -22,6 +22,8 @@ pub struct MeshReadOptions {
     pub material_has_overlay_interface: bool,
     /// UE 5.0+ `FSkinWeightVertexBuffer::bUse16BitBoneWeight` flag after `bUse16BitBoneIndex`.
     pub has_16bit_bone_weights_flag: bool,
+    /// UE 5.0+ `FSkeletalMeshLODRenderData::bIsLODCookedOut` (u8 bool) preceding `bInlined` (u8 bool).
+    pub has_lod_cooked_out_flag: bool,
 }
 
 impl Default for MeshReadOptions {
@@ -31,6 +33,7 @@ impl Default for MeshReadOptions {
             cloth_mapping_lods_2d: true,
             material_has_overlay_interface: false,
             has_16bit_bone_weights_flag: true,
+            has_lod_cooked_out_flag: true,
         }
     }
 }
@@ -226,8 +229,35 @@ fn read_lod_render_data(
         return Ok(None);
     }
 
-    // Cooked UE5 LODs have `bIsLODCookedOut` (u8 or absent) and `bInlined` (u8 or u32) depending on minor version;
-    // when streamed, an FBulkData follows holding the exact same SerializeStreamedData payload.
+    // Cooked UE5 LODs serialize `bIsLODCookedOut` (u8) followed by `bInlined` (u8); when streamed, an FBulkData
+    // follows holding the exact same SerializeStreamedData payload.
+    if opts.has_lod_cooked_out_flag {
+        let cooked_out = r.bool_u8()?;
+        let inlined = r.bool_u8()?;
+        if cooked_out {
+            return Ok(None);
+        }
+        let (position, vertex, weights, color) = if inlined {
+            read_streamed_lod_buffers(r, path, li, has_vertex_colors, opts)?
+        } else {
+            let (_hdr, place) = read_bulk_data(r)?;
+            let streamed_bytes = resolve_bulk_bytes(&place, package_id, set)?;
+            let mut sr = Reader::new(&streamed_bytes);
+            read_streamed_lod_buffers(&mut sr, path, li, has_vertex_colors, opts)?
+        };
+        return Ok(Some(UeSkelMeshLod {
+            screen_size: 0.0,
+            required_bones,
+            active_bone_indices,
+            sections,
+            index,
+            position,
+            vertex,
+            weights,
+            color,
+        }));
+    }
+
     let inlined = r.bool_u8()?;
     let (position, vertex, weights, color) = if inlined {
         read_streamed_lod_buffers(r, path, li, has_vertex_colors, opts)?
@@ -538,7 +568,8 @@ mod tests {
             exp.extend_from_slice(&1i32.to_le_bytes());
             exp.extend_from_slice(&0u16.to_le_bytes());
         }
-        // bInlined = 1
+        // bIsLODCookedOut = 0, bInlined = 1
+        exp.push(0);
         exp.push(1);
         // SerializeStreamedData FStripDataFlags
         exp.extend_from_slice(&[1u8, 0u8]);

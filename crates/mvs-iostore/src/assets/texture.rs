@@ -126,8 +126,15 @@ fn read_platform_data(
     package_id: u64,
     set: Option<&IoStoreSet>,
 ) -> Result<PlatformData> {
-    // UE5.0+ FTexturePlatformData starts with 16-byte PlaceholderDerivedData (only when bIsUsingDerivedData), followed
-    // by SizeX, SizeY, PackedData, PixelFormatString. In cooked IoStore packages SizeX > 0 immediately.
+    // UE5.0+ FTexturePlatformData starts with 16-byte zeroed PlaceholderDerivedData before SizeX, SizeY, PackedData,
+    // PixelFormatString. Detect and skip when the leading 16 bytes are zero and valid positive dimensions follow.
+    if r.remaining() >= 24 && r.data[r.pos..r.pos + 16] == [0u8; 16] {
+        let sx = i32::from_le_bytes(r.data[r.pos + 16..r.pos + 20].try_into().unwrap());
+        let sy = i32::from_le_bytes(r.data[r.pos + 20..r.pos + 24].try_into().unwrap());
+        if sx > 0 && sy > 0 {
+            r.pos += 16;
+        }
+    }
     let mut size_x = r.i32()?;
     let mut size_y = r.i32()?;
     let packed = r.u32()?;

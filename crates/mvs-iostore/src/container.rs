@@ -145,6 +145,12 @@ pub struct IoStoreSet {
     paths: IndexMap<String, (usize, u32)>,
     /// Lowercased path -> canonical path key in `paths`.
     lower: IndexMap<String, String>,
+    /// `FPackageId` (`ChunkId.id` for `ExportBundleData`) -> UE package path without `.uasset`/`.umap` extension.
+    package_paths: std::collections::HashMap<u64, String>,
+    /// `FPackageId` -> ordered `ImportedPackages` list decoded from `FIoContainerHeader` chunks.
+    package_imports: std::collections::HashMap<u64, Vec<u64>>,
+    /// Detected `FIoContainerHeader` version(s) if parsed.
+    pub container_header_versions: Vec<u32>,
 }
 
 impl IoStoreSet {
@@ -162,6 +168,9 @@ impl IoStoreSet {
         let mut containers = Vec::new();
         let mut paths = IndexMap::new();
         let mut lower = IndexMap::new();
+        let mut package_paths = std::collections::HashMap::new();
+        let mut package_imports = std::collections::HashMap::new();
+        let mut container_header_versions = Vec::new();
 
         for utoc in utocs {
             let is_global =
@@ -174,6 +183,12 @@ impl IoStoreSet {
             let cidx = containers.len();
             for (raw_path, entry_idx) in &c.toc.files {
                 let norm = normalize_virtual_path(raw_path);
+                if let Some(cid) = c.toc.chunk_ids.get(*entry_idx as usize)
+                    && cid.kind() == ChunkType::ExportBundleData
+                {
+                    let pkg_path = strip_package_ext(&norm);
+                    package_paths.insert(cid.id, pkg_path.to_owned());
+                }
                 let low = norm.to_ascii_lowercase();
                 if let Some(old_key) = lower.insert(low, norm.clone())
                     && old_key != norm
@@ -182,10 +197,26 @@ impl IoStoreSet {
                 }
                 paths.insert(norm, (cidx, *entry_idx));
             }
+            if !c.toc.directory_index_locked
+                && let Ok(Some((_, hdr_bytes))) = c.read_first_of_type(ChunkType::ContainerHeader)
+                && let Some((ver, imps)) = parse_container_header_imports(&hdr_bytes)
+            {
+                container_header_versions.push(ver);
+                package_imports.extend(imps);
+            }
             containers.push(c);
         }
 
-        Ok(Self { paks_dir: paks_dir.to_path_buf(), global, containers, paths, lower })
+        Ok(Self {
+            paks_dir: paks_dir.to_path_buf(),
+            global,
+            containers,
+            paths,
+            lower,
+            package_paths,
+            package_imports,
+            container_header_versions,
+        })
     }
 
     /// Every indexed virtual path across all mounted containers.
@@ -195,6 +226,21 @@ impl IoStoreSet {
 
     pub fn path_count(&self) -> usize {
         self.paths.len()
+    }
+
+    /// Resolves a UE5 `FPackageId` (`ChunkId.id`) to its UE package path (without `.uasset`/`.umap`).
+    pub fn package_path(&self, package_id: u64) -> Option<&str> {
+        self.package_paths.get(&package_id).map(String::as_str)
+    }
+
+    /// Returns the ordered `ImportedPackages` list decoded from `FIoContainerHeader` for `package_id`.
+    pub fn imported_packages(&self, package_id: u64) -> Option<&[u64]> {
+        self.package_imports.get(&package_id).map(Vec::as_slice)
+    }
+
+    /// Number of packages with `FIoContainerHeader` import tables loaded.
+    pub fn container_header_package_count(&self) -> usize {
+        self.package_imports.len()
     }
 
     /// Reads the raw chunk bytes for a virtual path (case-insensitive lookup).
@@ -225,6 +271,106 @@ impl IoStoreSet {
         }
         Ok(None)
     }
+}
+
+fn strip_package_ext(path: &str) -> &str {
+    for ext in [".uasset", ".umap"] {
+        if path.len() > ext.len() && path[path.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+            return &path[..path.len() - ext.len()];
+        }
+    }
+    path
+}
+
+/// Parses UE5 `FIoContainerHeader` (`Signature = 0x496f436e`) to recover each package's ordered `ImportedPackages`
+/// (`FPackageId` list), used by UE 5.0–5.2 Zen packages to resolve `PackageImport` indices.
+fn parse_container_header_imports(data: &[u8]) -> Option<(u32, std::collections::HashMap<u64, Vec<u64>>)> {
+    const SIGNATURE: u32 = 0x496F_436E;
+    if data.len() < 24 {
+        return None;
+    }
+    let sig = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    if sig != SIGNATURE {
+        return None;
+    }
+    let version = u32::from_le_bytes(data[4..8].try_into().ok()?);
+    let _container_id = u64::from_le_bytes(data[8..16].try_into().ok()?);
+
+    // Some pre-OptionalSegmentPackages builds store a leading `uint32 PackageCount` before `PackageIds`.
+    let try_at = |start: usize| -> Option<(Vec<u64>, &[u8])> {
+        let count = usize::try_from(i32::from_le_bytes(data.get(start..start + 4)?.try_into().ok()?)).ok()?;
+        let ids_end = start + 4 + count.checked_mul(8)?;
+        let ids_slice = data.get(start + 4..ids_end)?;
+        let store_len = usize::try_from(i32::from_le_bytes(data.get(ids_end..ids_end + 4)?.try_into().ok()?)).ok()?;
+        let store_slice = data.get(ids_end + 4..ids_end + 4 + store_len)?;
+        if count > 0 && store_len < count * 16 {
+            return None;
+        }
+        let ids: Vec<u64> = ids_slice.as_chunks::<8>().0.iter().map(|&c| u64::from_le_bytes(c)).collect();
+        Some((ids, store_slice))
+    };
+
+    let (pkg_ids, store_entries) = try_at(16).or_else(|| try_at(20))?;
+    if pkg_ids.is_empty() {
+        return Some((version, std::collections::HashMap::new()));
+    }
+
+    // Self-validate `FFilePackageStoreEntry` stride & `ImportedPackages` field offset:
+    // - v0..=v2: ExportCount(4), ExportBundleCount(4), ImportedPackages(8), ShaderMapHashes(8) -> (stride 24, off 8)
+    // - v3 (NoExportInfo): ImportedPackages(8), ShaderMapHashes(8) -> (stride 16, off 0)
+    // - older/padded: (stride 32, off 16)
+    let candidates: [(usize, usize); 3] =
+        if version >= 3 { [(16, 0), (24, 8), (32, 16)] } else { [(24, 8), (16, 0), (32, 16)] };
+
+    for (stride, imp_off) in candidates {
+        let Some(table_bytes) = pkg_ids.len().checked_mul(stride) else { continue };
+        if table_bytes > store_entries.len() {
+            continue;
+        }
+        let check_n = pkg_ids.len().min(512);
+        let mut valid = true;
+        let mut non_empty = 0usize;
+        for i in 0..check_n {
+            let field_pos = i * stride + imp_off;
+            let num = i32::from_le_bytes(store_entries[field_pos..field_pos + 4].try_into().unwrap());
+            let rel = i32::from_le_bytes(store_entries[field_pos + 4..field_pos + 8].try_into().unwrap());
+            if !(0..=65536).contains(&num) {
+                valid = false;
+                break;
+            }
+            if num > 0 {
+                non_empty += 1;
+                let Ok(abs) = usize::try_from((field_pos as i64) + i64::from(rel)) else {
+                    valid = false;
+                    break;
+                };
+                if abs < table_bytes || abs.checked_add((num as usize) * 8).is_none_or(|e| e > store_entries.len()) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid || (pkg_ids.len() > 8 && non_empty == 0) {
+            continue;
+        }
+
+        let mut map = std::collections::HashMap::with_capacity(pkg_ids.len());
+        for (i, &pkg_id) in pkg_ids.iter().enumerate() {
+            let field_pos = i * stride + imp_off;
+            let num = i32::from_le_bytes(store_entries[field_pos..field_pos + 4].try_into().unwrap());
+            let rel = i32::from_le_bytes(store_entries[field_pos + 4..field_pos + 8].try_into().unwrap());
+            if num <= 0 {
+                continue;
+            }
+            let Ok(abs) = usize::try_from((field_pos as i64) + i64::from(rel)) else { continue };
+            let Some(end) = abs.checked_add((num as usize) * 8) else { continue };
+            let Some(slice) = store_entries.get(abs..end) else { continue };
+            let imps: Vec<u64> = slice.as_chunks::<8>().0.iter().map(|&c| u64::from_le_bytes(c)).collect();
+            map.insert(pkg_id, imps);
+        }
+        return Some((version, map));
+    }
+    None
 }
 
 /// Converts UE5 IoStore relative mount paths (e.g. `../../../MultiVersus/Content/Characters/C031/foo.uasset`,
@@ -355,5 +501,40 @@ mod tests {
         assert_eq!(set.read_chunk(cid).unwrap().unwrap(), plain_chunk);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_ue5_container_header_package_imports() {
+        // Build a synthetic FIoContainerHeader v2 (stride 24, ImportedPackages at +8) with 2 packages.
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&0x496F_436Eu32.to_le_bytes()); // Signature
+        hdr.extend_from_slice(&2u32.to_le_bytes()); // Version = OptionalSegmentPackages
+        hdr.extend_from_slice(&0xCAFEu64.to_le_bytes()); // ContainerId
+        // PackageIds: [0x1111, 0x2222]
+        hdr.extend_from_slice(&2i32.to_le_bytes());
+        hdr.extend_from_slice(&0x1111u64.to_le_bytes());
+        hdr.extend_from_slice(&0x2222u64.to_le_bytes());
+        // StoreEntries: 2 * 24 = 48 bytes header table + 2 * 8 = 16 bytes imported IDs payload (total 64 bytes)
+        let mut entries = Vec::new();
+        // Entry 0 (0x1111): imports [0xAAAA, 0xBBBB] at offset 48 (relative to field at byte 8 => +40)
+        entries.extend_from_slice(&1i32.to_le_bytes()); // ExportCount
+        entries.extend_from_slice(&1i32.to_le_bytes()); // ExportBundleCount
+        entries.extend_from_slice(&2i32.to_le_bytes()); // ImportedPackages.num
+        entries.extend_from_slice(&40i32.to_le_bytes()); // offset from byte 8 -> byte 48
+        entries.extend_from_slice(&0i32.to_le_bytes()); // ShaderMapHashes.num
+        entries.extend_from_slice(&0i32.to_le_bytes());
+        // Entry 1 (0x2222): 0 imports
+        entries.extend_from_slice(&[0u8; 24]);
+        // Payload at offset 48
+        entries.extend_from_slice(&0xAAAAu64.to_le_bytes());
+        entries.extend_from_slice(&0xBBBBu64.to_le_bytes());
+
+        hdr.extend_from_slice(&(entries.len() as i32).to_le_bytes());
+        hdr.extend_from_slice(&entries);
+
+        let (ver, map) = parse_container_header_imports(&hdr).unwrap();
+        assert_eq!(ver, 2);
+        assert_eq!(map.get(&0x1111).map(Vec::as_slice), Some(&[0xAAAAu64, 0xBBBBu64][..]));
+        assert!(!map.contains_key(&0x2222));
     }
 }

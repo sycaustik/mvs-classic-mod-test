@@ -47,8 +47,10 @@ pub struct ZenPackageHeader {
     pub imported_public_export_hashes: Vec<u64>,
     pub imports: Vec<PackageObjectIndex>,
     pub exports: Vec<ExportMapEntry>,
-    /// UE 5.3+ `ImportedPackageNames` table (package paths referenced by `PackageImport` entries).
+    /// UE 5.3+ `ImportedPackageNames` table (or populated via [`Self::populate_imported_packages`] on UE 5.0–5.2).
     pub imported_package_names: Vec<String>,
+    /// UE 5.0–5.2 `GraphData` referenced `FPackageId`s (when present between `GraphDataOffset` and `HeaderSize`).
+    pub graph_imported_package_ids: Vec<u64>,
 }
 
 /// Resolved top-level export metadata from a Zen Package.
@@ -86,7 +88,9 @@ impl ZenPackageHeader {
 
         // Auto-detect UE 5.3+ (52 bytes: dep headers, dep entries, imported package names at 40..52) vs UE 5.0-5.2
         // (44 bytes: GraphDataOffset at 40..44).
-        let (summary_version, after_summary, imported_pkg_names_off) = if data.len() >= SUMMARY_UE53_SIZE {
+        let (summary_version, after_summary, imported_pkg_names_off, graph_data_off) = if data.len()
+            >= SUMMARY_UE53_SIZE
+        {
             let dep_hdr = i32::from_le_bytes(data[40..44].try_into().unwrap());
             let dep_ent = i32::from_le_bytes(data[44..48].try_into().unwrap());
             let imp_pkg = i32::from_le_bytes(data[48..52].try_into().unwrap());
@@ -94,12 +98,13 @@ impl ZenPackageHeader {
             let looks_53 =
                 dep_hdr >= export_bundle_entries_offset && dep_hdr <= dep_ent && dep_ent <= imp_pkg && imp_pkg <= hs;
             if looks_53 {
-                (ZenSummaryVersion::Ue53Plus, SUMMARY_UE53_SIZE, Some(imp_pkg as usize))
+                (ZenSummaryVersion::Ue53Plus, SUMMARY_UE53_SIZE, Some(imp_pkg as usize), None)
             } else {
-                (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE, None)
+                (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE, None, usize::try_from(dep_hdr).ok())
             }
         } else {
-            (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE, None)
+            let g_off = i32::from_le_bytes(data[40..44].try_into().unwrap());
+            (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE, None, usize::try_from(g_off).ok())
         };
 
         let mut pos = after_summary;
@@ -206,6 +211,16 @@ impl ZenPackageHeader {
             }
         }
 
+        // UE 5.0–5.2 GraphData (at GraphDataOffset..HeaderSize) lists referenced FPackageIds + external arcs.
+        let mut graph_imported_package_ids = Vec::new();
+        if let Some(off) = graph_data_off
+            && off >= bundle_start
+            && off < header_size as usize
+            && let Some(ids) = parse_ue50_graph_data(&data[off..header_size as usize])
+        {
+            graph_imported_package_ids = ids;
+        }
+
         Ok(Self {
             summary_version,
             has_versioning_info: b_has_versioning != 0,
@@ -218,7 +233,25 @@ impl ZenPackageHeader {
             imports,
             exports,
             imported_package_names,
+            graph_imported_package_ids,
         })
+    }
+
+    /// Populates `imported_package_names` on UE 5.0–5.2 packages using `FIoContainerHeader` imports (or `GraphData`)
+    /// and the mounted `IoStoreSet` `FPackageId -> path` table so `PackageImport` indices resolve to UE asset paths.
+    pub fn populate_imported_packages(&mut self, package_id: u64, set: &crate::container::IoStoreSet) {
+        if !self.imported_package_names.is_empty() {
+            return;
+        }
+        let ids: &[u64] =
+            set.imported_packages(package_id).filter(|s| !s.is_empty()).unwrap_or(&self.graph_imported_package_ids);
+        if ids.is_empty() {
+            return;
+        }
+        self.imported_package_names = ids
+            .iter()
+            .map(|&id| set.package_path(id).map(str::to_owned).unwrap_or_else(|| format!("Package({id:#018x})")))
+            .collect();
     }
 
     /// True when the package uses UE5 unversioned property serialization (`PKG_UnversionedProperties`).
@@ -356,6 +389,25 @@ impl ZenPackageHeader {
             }
         }
     }
+}
+
+/// Parses UE 5.0–5.2 `GraphData` (`ReferencedPackagesCount` + `(FPackageId, TArray<FArc>)` pairs) when it occupies
+/// `GraphDataOffset..HeaderSize` cleanly.
+fn parse_ue50_graph_data(slice: &[u8]) -> Option<Vec<u64>> {
+    let mut r = Reader::new(slice);
+    let count = usize::try_from(r.i32().ok()?).ok()?;
+    if count > 65536 {
+        return None;
+    }
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        let pkg_id = r.u64().ok()?;
+        let arcs = usize::try_from(r.i32().ok()?).ok()?;
+        let skip_bytes = arcs.checked_mul(8)?;
+        r.skip(skip_bytes).ok()?;
+        ids.push(pkg_id);
+    }
+    (r.pos == slice.len()).then_some(ids)
 }
 
 #[cfg(test)]

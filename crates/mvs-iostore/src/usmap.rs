@@ -78,6 +78,27 @@ pub struct Usmap {
 }
 
 impl Usmap {
+    /// Builds a [`Usmap`] directly from extracted enums and structs (e.g. static UHT reflection from a local game
+    /// executable), populating the case-insensitive struct lookup table.
+    pub fn from_parts(enums: IndexMap<String, IndexMap<i64, String>>, structs: IndexMap<String, UsmapStruct>) -> Self {
+        let mut struct_lower = HashMap::with_capacity(structs.len());
+        for name in structs.keys() {
+            struct_lower.insert(name.to_ascii_lowercase(), name.clone());
+        }
+        Self { version: 4, enums, structs, struct_lower }
+    }
+
+    /// Returns true if a struct or class schema with `name` (case-insensitive) is present.
+    pub fn has_struct(&self, name: &str) -> bool {
+        self.struct_lower.contains_key(&name.to_ascii_lowercase())
+    }
+
+    /// Looks up a struct or class schema by `name` (case-insensitive).
+    pub fn get_struct(&self, name: &str) -> Option<&UsmapStruct> {
+        let key = self.struct_lower.get(&name.to_ascii_lowercase())?;
+        self.structs.get(key)
+    }
+
     /// Reads and parses a `.usmap` file from disk.
     pub fn open(path: &Path, oodle: Option<&OodleLib>) -> Result<Self> {
         let data = std::fs::read(path).map_err(|e| IoStoreError::Io(path.to_path_buf(), e))?;
