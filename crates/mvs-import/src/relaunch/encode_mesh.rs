@@ -217,7 +217,8 @@ fn split_tangents(path: &str, li: usize, lod: &UeSkelMeshLod) -> Result<(&'stati
     let half = if lod.vertex.high_precision_tangents { 8usize } else { 4usize };
     let stride = half * 2;
     let n = lod.vertex.vertices;
-    if lod.vertex.tangents.len() < n * stride {
+    let need = n.checked_mul(stride).ok_or_else(|| format!("{path}: LOD {li}: tangent size overflow"))?;
+    if lod.vertex.tangents.len() < need {
         return Err(format!("{path}: LOD {li}: tangent buffer truncated"));
     }
     let mut tx = Vec::with_capacity(n * half);
@@ -233,9 +234,13 @@ fn split_tangents(path: &str, li: usize, lod: &UeSkelMeshLod) -> Result<(&'stati
 fn extract_uv_channel(path: &str, li: usize, lod: &UeSkelMeshLod, channel: usize) -> Result<Vec<u8>, String> {
     let elem = if lod.vertex.full_precision_uvs { 8usize } else { 4usize };
     let channels = lod.vertex.tex_coords;
+    if channels > 16 {
+        return Err(format!("{path}: LOD {li}: implausible UV channel count {channels}"));
+    }
     let n = lod.vertex.vertices;
     let stride = channels * elem;
-    if lod.vertex.uvs.len() < n * stride {
+    let need = n.checked_mul(stride).ok_or_else(|| format!("{path}: LOD {li}: UV size overflow"))?;
+    if lod.vertex.uvs.len() < need {
         return Err(format!("{path}: LOD {li}: UV buffer truncated"));
     }
     let mut out = Vec::with_capacity(n * elem);
@@ -268,6 +273,12 @@ fn build_skin_streams(path: &str, li: usize, lod: &UeSkelMeshLod, bones: usize) 
     if w.vertices != n {
         return Err(format!("{path}: LOD {li}: {n} vertices != {} skin weight vertices", w.vertices));
     }
+    if n > 4_000_000 || w.max_bone_influences > 64 {
+        return Err(format!(
+            "{path}: LOD {li}: implausible skin weight dimensions ({n} verts, {} max influences)",
+            w.max_bone_influences
+        ));
+    }
 
     let capped_max = w.max_bone_influences.clamp(1, 8);
     let stream_count = if capped_max > 4 { 2 } else { 1 };
@@ -286,20 +297,25 @@ fn build_skin_streams(path: &str, li: usize, lod: &UeSkelMeshLod, bones: usize) 
             .map_err(|_| format!("{path}: LOD {li}: section {si} negative BaseVertexIndex"))?;
         let count_v = usize::try_from(sec.num_vertices)
             .map_err(|_| format!("{path}: LOD {li}: section {si} negative NumVertices"))?;
-        if base_v != covered || base_v + count_v > n {
+        if base_v != covered || base_v.checked_add(count_v).is_none_or(|end| end > n) {
             return Err(format!(
                 "{path}: LOD {li}: section {si} vertex range {base_v}..{} invalid for {n}",
-                base_v + count_v
+                base_v.saturating_add(count_v)
             ));
         }
 
         for v in base_v..base_v + count_v {
             let (off, cnt) = if let Some(lookup) = &w.lookup {
-                let e = lookup[v];
+                let &e = lookup
+                    .get(v)
+                    .ok_or_else(|| format!("{path}: LOD {li}: lookup index {v} out of range ({})", lookup.len()))?;
                 ((e >> 8) as usize, (e & 0xFF) as usize)
             } else {
                 (v * per_fixed, w.max_bone_influences)
             };
+            if cnt > 64 {
+                return Err(format!("{path}: LOD {li}: vertex {v} implausible influence count {cnt}"));
+            }
 
             let mut pairs: Vec<(u16, u16)> = Vec::with_capacity(cnt);
             for k in 0..cnt {

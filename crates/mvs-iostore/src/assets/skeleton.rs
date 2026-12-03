@@ -27,6 +27,10 @@ pub(crate) fn read_reference_skeleton(
 ) -> Result<UeReferenceSkeleton> {
     let n = r.i32()?;
     let count = usize::try_from(n).map_err(|_| IoStoreError::Format(format!("negative bone count {n}")))?;
+    let min_bytes = count.saturating_mul(if lwc_doubles { 92 } else { 52 });
+    if count > 65_536 || min_bytes > r.remaining() {
+        return Err(IoStoreError::Format(format!("implausible bone count {count} (remaining {}B)", r.remaining())));
+    }
 
     let mut bones = Vec::with_capacity(count);
     let mut parents = Vec::with_capacity(count);

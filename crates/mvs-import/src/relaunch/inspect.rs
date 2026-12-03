@@ -53,9 +53,52 @@ fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
     }
 }
 
+fn panic_payload_str(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
+}
+
+fn catch_result<T, E: std::fmt::Display>(f: impl FnOnce() -> Result<T, E>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(payload) => Err(format!("PANIC: {}", panic_payload_str(payload.as_ref()))),
+    }
+}
+
 /// Runs the UE5 Relaunch directory inspection CLI over `args` and prints the structural summary to stdout (and
 /// optionally to `--out <file>`).
 pub fn run_inspect(mut args: Vec<String>) -> Result<(), String> {
+    let out_path = take_opt(&mut args, "--out").map(PathBuf::from);
+    if let Some(p) = &out_path {
+        let _ = std::fs::write(p, "mvs inspect-relaunch: starting...\n");
+        let log_path = p.clone();
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                let _ = writeln!(f, "\nFATAL PANIC: {info}");
+            }
+            prev(info);
+        }));
+    }
+    match run_inspect_inner(args, out_path.as_deref()) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if let Some(p) = &out_path {
+                let _ = std::fs::write(p, format!("ERROR: {e}\n"));
+            }
+            Err(e)
+        }
+    }
+}
+
+fn run_inspect_inner(mut args: Vec<String>, out_path: Option<&Path>) -> Result<(), String> {
     let filter = take_opt(&mut args, "--filter");
     let aes_key_raw = take_opt(&mut args, "--aes-key");
     let aes_key_file = take_opt(&mut args, "--aes-key-file").map(PathBuf::from);
@@ -63,7 +106,6 @@ pub fn run_inspect(mut args: Vec<String>) -> Result<(), String> {
     let oodle_path = take_opt(&mut args, "--oodle").map(PathBuf::from);
     let usmap_path = take_opt(&mut args, "--usmap").map(PathBuf::from);
     let store_path = take_opt(&mut args, "--store").map(PathBuf::from);
-    let out_path = take_opt(&mut args, "--out").map(PathBuf::from);
     let limit = take_num(&mut args, "--limit")?.unwrap_or(200);
     let inspect_classes = take_flag(&mut args, "--classes");
     let probe_assets = take_flag(&mut args, "--probe-assets");
@@ -97,31 +139,15 @@ pub fn run_inspect(mut args: Vec<String>) -> Result<(), String> {
     };
 
     if probe_assets {
-        let out = match run_probe_assets(&root, &opts, store_path.as_deref()) {
-            Ok(s) => s,
-            Err(e) => {
-                if let Some(p) = &out_path {
-                    let _ = std::fs::write(p, format!("ERROR: {e}\n"));
-                }
-                return Err(e);
-            }
-        };
+        let out = catch_result(|| run_probe_assets(&root, &opts, store_path.as_deref(), out_path))?;
         print!("{out}");
         if let Some(p) = out_path {
-            std::fs::write(&p, &out).map_err(|e| format!("write {}: {e}", p.display()))?;
+            std::fs::write(p, &out).map_err(|e| format!("write {}: {e}", p.display()))?;
         }
         return Ok(());
     }
 
-    let rep = match inspect_relaunch_dir(&root, &opts) {
-        Ok(r) => r,
-        Err(e) => {
-            if let Some(p) = &out_path {
-                let _ = std::fs::write(p, format!("ERROR: {e}\n"));
-            }
-            return Err(e.to_string());
-        }
-    };
+    let rep = catch_result(|| inspect_relaunch_dir(&root, &opts))?;
 
     let mut out = String::new();
     if json {
@@ -245,13 +271,18 @@ pub fn run_inspect(mut args: Vec<String>) -> Result<(), String> {
 
     print!("{out}");
     if let Some(p) = out_path {
-        std::fs::write(&p, &out).map_err(|e| format!("write {}: {e}", p.display()))?;
+        std::fs::write(p, &out).map_err(|e| format!("write {}: {e}", p.display()))?;
     }
     Ok(())
 }
 
 /// Runs a live decode & conversion dry-run against matched relaunch packages using the auto-extracted UHT `Usmap`.
-fn run_probe_assets(root: &Path, opts: &InspectOptions, store_path: Option<&Path>) -> Result<String, String> {
+fn run_probe_assets(
+    root: &Path,
+    opts: &InspectOptions,
+    store_path: Option<&Path>,
+    out_path: Option<&Path>,
+) -> Result<String, String> {
     let mount = open_relaunch_mount(root, opts, true).map_err(|e| e.to_string())?;
     let mut out = String::new();
     let _ = writeln!(out, "=== RELAUNCH ASSET PROBE ===");
@@ -307,7 +338,13 @@ fn run_probe_assets(root: &Path, opts: &InspectOptions, store_path: Option<&Path
         }
     }
 
-    let donor = store_path.and_then(|sp| Store::open(sp).ok()).and_then(|st| find_donor_character_material(&st, None));
+    let donor = store_path.and_then(|sp| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Store::open(sp).ok().and_then(|st| find_donor_character_material(&st, None))
+        }))
+        .ok()
+        .flatten()
+    });
     if let Some((dp, _)) = &donor {
         let _ = writeln!(out, "donor MVMT: {dp}");
     }
@@ -324,6 +361,9 @@ fn run_probe_assets(root: &Path, opts: &InspectOptions, store_path: Option<&Path
         .collect();
     matched.sort();
     let _ = writeln!(out, "matched .uasset packages: {}", matched.len());
+    if let Some(p) = out_path {
+        let _ = std::fs::write(p, format!("{out}\n(scanning {} packages...)\n", matched.len()));
+    }
 
     let mut tex_total = 0usize;
     let mut tex_ok = 0usize;
@@ -361,11 +401,17 @@ fn run_probe_assets(root: &Path, opts: &InspectOptions, store_path: Option<&Path
         data_probes.insert(cls, (cap, Vec::new()));
     }
 
-    for path in &matched {
+    for (pkg_idx, path) in matched.iter().enumerate() {
+        if let Some(p) = out_path
+            && pkg_idx > 0
+            && pkg_idx.is_multiple_of(64)
+        {
+            let _ = std::fs::write(p, format!("{out}\n(scanning {}/{}: {path})\n", pkg_idx + 1, matched.len()));
+        }
         let Some((container, entry_idx)) = mount.set.locate_path(path) else { continue };
         let package_id = container.toc.chunk_ids.get(entry_idx).map_or(0, |c| c.id);
-        let Ok(raw) = container.read_entry(entry_idx) else { continue };
-        let Ok(mut hdr) = ZenPackageHeader::parse(&raw) else { continue };
+        let Ok(raw) = catch_result(|| container.read_entry(entry_idx)) else { continue };
+        let Ok(mut hdr) = catch_result(|| ZenPackageHeader::parse(&raw)) else { continue };
         hdr.populate_imported_packages(package_id, &mount.set);
         let cx = PropContext::ue5(&hdr, mount.global_script.as_ref(), mount.usmap.as_ref());
 
@@ -377,8 +423,8 @@ fn run_probe_assets(root: &Path, opts: &InspectOptions, store_path: Option<&Path
             match short {
                 "Texture2D" | "TextureCube" => {
                     tex_total += 1;
-                    match read_texture(&raw, exp.index, &cx, package_id, Some(&mount.set)) {
-                        Ok(tex) => match encode_ue_texture(&tex) {
+                    match catch_result(|| read_texture(&raw, exp.index, &cx, package_id, Some(&mount.set))) {
+                        Ok(tex) => match catch_result(|| encode_ue_texture(&tex)) {
                             Ok(mvtx) => {
                                 tex_ok += 1;
                                 imported_textures.insert(
@@ -416,10 +462,10 @@ fn run_probe_assets(root: &Path, opts: &InspectOptions, store_path: Option<&Path
                 }
                 "Skeleton" => {
                     skel_total += 1;
-                    match read_skeleton(&raw, exp.index, &cx) {
+                    match catch_result(|| read_skeleton(&raw, exp.index, &cx)) {
                         Ok(sk) => {
                             let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
-                            match encode_ue_skeleton(&obj_path, &sk) {
+                            match catch_result(|| encode_ue_skeleton(&obj_path, &sk)) {
                                 Ok(bytes) => {
                                     skel_ok += 1;
                                     let head: Vec<&str> = sk.bones.iter().take(6).map(String::as_str).collect();
@@ -447,15 +493,17 @@ fn run_probe_assets(root: &Path, opts: &InspectOptions, store_path: Option<&Path
                 }
                 "SkeletalMesh" => {
                     mesh_total += 1;
-                    match read_skeletal_mesh(
-                        &raw,
-                        exp.index,
-                        &cx,
-                        package_id,
-                        Some(&mount.set),
-                        MeshReadOptions::default(),
-                    ) {
-                        Ok(mesh) => match encode_ue_skeletal_mesh(&mesh) {
+                    match catch_result(|| {
+                        read_skeletal_mesh(
+                            &raw,
+                            exp.index,
+                            &cx,
+                            package_id,
+                            Some(&mount.set),
+                            MeshReadOptions::default(),
+                        )
+                    }) {
+                        Ok(mesh) => match catch_result(|| encode_ue_skeletal_mesh(&mesh)) {
                             Ok(mvm1) => {
                                 mesh_ok += 1;
                                 if mesh_samples.len() < 4 {
@@ -502,7 +550,7 @@ fn run_probe_assets(root: &Path, opts: &InspectOptions, store_path: Option<&Path
                 }
                 "MaterialInstanceConstant" => {
                     mat_total += 1;
-                    match read_material_instance(&raw, exp.index, &cx) {
+                    match catch_result(|| read_material_instance(&raw, exp.index, &cx)) {
                         Ok(mi) => {
                             mat_ok += 1;
                             if mat_samples.len() < 4 {
@@ -538,7 +586,11 @@ fn run_probe_assets(root: &Path, opts: &InspectOptions, store_path: Option<&Path
                             || samples.is_empty()
                             || path.to_ascii_lowercase().contains("attack");
                         if want {
-                            samples.push(probe_object_summary(path, &raw, exp.index, &cx, short == "AnimSequence"));
+                            let summary = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                probe_object_summary(path, &raw, exp.index, &cx, short == "AnimSequence")
+                            }))
+                            .unwrap_or_else(|p| format!("  {path}: PANIC: {}", panic_payload_str(p.as_ref())));
+                            samples.push(summary);
                         }
                     }
                 }
@@ -548,7 +600,7 @@ fn run_probe_assets(root: &Path, opts: &InspectOptions, store_path: Option<&Path
 
     if let Some((_, donor_bytes)) = &donor {
         for mi in &decoded_mats {
-            match reparent_ue_material(donor_bytes, mi, &imported_textures) {
+            match catch_result(|| reparent_ue_material(donor_bytes, mi, &imported_textures)) {
                 Ok(_) => mat_reparent_ok += 1,
                 Err(e) => {
                     if mat_errs.len() < 5 {
@@ -611,30 +663,33 @@ fn run_probe_assets(root: &Path, opts: &InspectOptions, store_path: Option<&Path
 }
 
 fn tail_hex_hint(raw: &[u8], export_idx: usize, cx: &PropContext<'_>, max_bytes: usize) -> String {
-    let Ok(slice) = cx.hdr.export_data_slice(raw, export_idx) else { return String::new() };
-    match read_export_object(raw, export_idx, cx) {
-        Ok(obj) => {
-            let tail = &slice[obj.tail_offset..];
-            let hex: Vec<String> = tail.iter().take(max_bytes).map(|b| format!("{b:02x}")).collect();
-            format!(
-                " [props={}, tail_off={}, tail_len={}, head={}]",
-                obj.props.len(),
-                obj.tail_offset,
-                tail.len(),
-                hex.join(" ")
-            )
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(slice) = cx.hdr.export_data_slice(raw, export_idx) else { return String::new() };
+        match read_export_object(raw, export_idx, cx) {
+            Ok(obj) => {
+                let tail = &slice[obj.tail_offset..];
+                let hex: Vec<String> = tail.iter().take(max_bytes).map(|b| format!("{b:02x}")).collect();
+                format!(
+                    " [props={}, tail_off={}, tail_len={}, head={}]",
+                    obj.props.len(),
+                    obj.tail_offset,
+                    tail.len(),
+                    hex.join(" ")
+                )
+            }
+            Err(_) => {
+                let hex: Vec<String> = slice.iter().take(max_bytes.min(24)).map(|b| format!("{b:02x}")).collect();
+                format!(
+                    " [slice_len={}, hdr={}, cooked_hdr={}, slice_head={}]",
+                    slice.len(),
+                    cx.hdr.header_size,
+                    cx.hdr.cooked_header_size,
+                    hex.join(" ")
+                )
+            }
         }
-        Err(_) => {
-            let hex: Vec<String> = slice.iter().take(max_bytes.min(24)).map(|b| format!("{b:02x}")).collect();
-            format!(
-                " [slice_len={}, hdr={}, cooked_hdr={}, slice_head={}]",
-                slice.len(),
-                cx.hdr.header_size,
-                cx.hdr.cooked_header_size,
-                hex.join(" ")
-            )
-        }
-    }
+    }))
+    .unwrap_or_default()
 }
 
 fn probe_object_summary(

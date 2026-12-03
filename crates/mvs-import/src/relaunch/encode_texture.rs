@@ -85,7 +85,10 @@ pub fn encode_ue_texture(tex: &UeTexture) -> Result<Vec<u8>, String> {
     }
 
     let last = header_mips.last().expect("non-empty");
-    let total = (last.offset as usize) + (last.length as usize);
+    let total = (last.offset as usize)
+        .checked_add(last.length as usize)
+        .filter(|&t| t <= 512 * 1024 * 1024)
+        .ok_or_else(|| format!("{}: texture exceeds 512 MB limit", tex.path))?;
     let mut out = vec![0u8; total];
     let header = TextureHeader {
         format,

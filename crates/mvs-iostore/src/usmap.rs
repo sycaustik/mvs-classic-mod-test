@@ -147,7 +147,7 @@ impl Usmap {
 
         let mut pr = Reader::new(&payload);
         let name_count = pr.u32()? as usize;
-        let mut names = Vec::with_capacity(name_count);
+        let mut names = Vec::with_capacity(name_count.min(pr.remaining()));
         for _ in 0..name_count {
             let len = if version >= 2 { pr.u16()? as usize } else { pr.u8()? as usize };
             let raw = pr.take(len)?;
@@ -162,11 +162,11 @@ impl Usmap {
         };
 
         let enum_count = pr.u32()? as usize;
-        let mut enums = IndexMap::with_capacity(enum_count);
+        let mut enums = IndexMap::with_capacity(enum_count.min(pr.remaining()));
         for _ in 0..enum_count {
             let ename = name_at(pr.u32()?)?;
             let count = if version >= 3 { pr.u16()? as usize } else { pr.u8()? as usize };
-            let mut entries = IndexMap::with_capacity(count);
+            let mut entries = IndexMap::with_capacity(count.min(pr.remaining()));
             for i in 0..count {
                 if version >= 4 {
                     let val = pr.i64()?;
@@ -181,15 +181,15 @@ impl Usmap {
         }
 
         let struct_count = pr.u32()? as usize;
-        let mut structs = IndexMap::with_capacity(struct_count);
-        let mut struct_lower = HashMap::with_capacity(struct_count);
+        let mut structs = IndexMap::with_capacity(struct_count.min(pr.remaining()));
+        let mut struct_lower = HashMap::with_capacity(struct_count.min(pr.remaining()));
         for _ in 0..struct_count {
             let sname = name_at(pr.u32()?)?;
             let super_idx = pr.u32()?;
             let super_struct = if super_idx == u32::MAX { None } else { Some(name_at(super_idx)?) };
             let prop_count = pr.u16()?;
             let serial_count = pr.u16()? as usize;
-            let mut properties = Vec::with_capacity(serial_count);
+            let mut properties = Vec::with_capacity(serial_count.min(pr.remaining()));
             for _ in 0..serial_count {
                 let schema_idx = pr.u16()?;
                 let array_size = pr.u8()?;

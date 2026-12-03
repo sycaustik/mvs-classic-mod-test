@@ -176,7 +176,7 @@ pub fn read_object_properties(
     Ok(DecodedObject { props, guid, tail_offset: r.pos })
 }
 
-const MAX_DEPTH: usize = 48;
+const MAX_DEPTH: usize = 32;
 
 fn read_fname(r: &mut Reader<'_>, cx: &PropContext<'_>) -> Result<String> {
     let raw_index = r.u32()?;
@@ -289,7 +289,13 @@ fn read_unversioned_value(
         UsmapPropType::MulticastDelegate => {
             let count =
                 usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative delegate count".into()))?;
-            let mut items = Vec::with_capacity(count);
+            if count.checked_mul(12).is_none_or(|n| n > r.remaining()) {
+                return Err(IoStoreError::Format(format!(
+                    "delegate count {count} exceeds remaining {}B",
+                    r.remaining()
+                )));
+            }
+            let mut items = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
                 let obj = read_fpackage_index(r, cx)?;
                 let func = read_fname(r, cx)?;
@@ -303,7 +309,13 @@ fn read_unversioned_value(
         UsmapPropType::FieldPath => {
             let count =
                 usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative FieldPath count".into()))?;
-            let mut segs = Vec::with_capacity(count);
+            if count.checked_mul(8).is_none_or(|n| n > r.remaining()) {
+                return Err(IoStoreError::Format(format!(
+                    "FieldPath count {count} exceeds remaining {}B",
+                    r.remaining()
+                )));
+            }
+            let mut segs = Vec::with_capacity(count.min(1024));
             for _ in 0..count {
                 segs.push(read_fname(r, cx)?);
             }
@@ -326,6 +338,9 @@ fn read_unversioned_value(
         }
         UsmapPropType::Array(inner) => {
             let count = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative array count".into()))?;
+            if count > r.remaining() {
+                return Err(IoStoreError::Format(format!("array count {count} exceeds remaining {}B", r.remaining())));
+            }
             let mut items = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
                 items.push(read_unversioned_value(r, inner, cx, depth + 1)?);
@@ -336,10 +351,19 @@ fn read_unversioned_value(
             // TSet serialization in UE: NumElementsToRemove (i32) + removed elements + NumElements (i32) + elements.
             let rem =
                 usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative set remove count".into()))?;
+            if rem > r.remaining() {
+                return Err(IoStoreError::Format(format!(
+                    "set remove count {rem} exceeds remaining {}B",
+                    r.remaining()
+                )));
+            }
             for _ in 0..rem {
                 let _ = read_unversioned_value(r, inner, cx, depth + 1)?;
             }
             let count = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative set count".into()))?;
+            if count > r.remaining() {
+                return Err(IoStoreError::Format(format!("set count {count} exceeds remaining {}B", r.remaining())));
+            }
             let mut items = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
                 items.push(read_unversioned_value(r, inner, cx, depth + 1)?);
@@ -350,10 +374,19 @@ fn read_unversioned_value(
             // TMap serialization: NumKeysToRemove + removed keys + NumEntries + (key, val) pairs.
             let rem =
                 usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative map remove count".into()))?;
+            if rem > r.remaining() {
+                return Err(IoStoreError::Format(format!(
+                    "map remove count {rem} exceeds remaining {}B",
+                    r.remaining()
+                )));
+            }
             for _ in 0..rem {
                 let _ = read_unversioned_value(r, kty, cx, depth + 1)?;
             }
             let count = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative map count".into()))?;
+            if count.checked_mul(2).is_none_or(|n| n > r.remaining()) {
+                return Err(IoStoreError::Format(format!("map count {count} exceeds remaining {}B", r.remaining())));
+            }
             let mut pairs = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
                 let k = read_unversioned_value(r, kty, cx, depth + 1)?;
@@ -627,7 +660,13 @@ fn read_struct_value(r: &mut Reader<'_>, struct_name: &str, cx: &PropContext<'_>
         "GameplayTag" => Ok(UeValue::Name(read_fname(r, cx)?)),
         "GameplayTagContainer" => {
             let count = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative tag count".into()))?;
-            let mut tags = Vec::with_capacity(count);
+            if count.checked_mul(8).is_none_or(|n| n > r.remaining()) {
+                return Err(IoStoreError::Format(format!(
+                    "GameplayTagContainer count {count} exceeds remaining {}B",
+                    r.remaining()
+                )));
+            }
+            let mut tags = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
                 tags.push(UeValue::Name(read_fname(r, cx)?));
             }
@@ -772,6 +811,12 @@ fn read_ftext(r: &mut Reader<'_>, cx: &PropContext<'_>, depth: usize) -> Result<
             let fmt = read_ftext(r, cx, depth + 1)?;
             let count =
                 usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative FText arg count".into()))?;
+            if count > r.remaining() {
+                return Err(IoStoreError::Format(format!(
+                    "FText arg count {count} exceeds remaining {}B",
+                    r.remaining()
+                )));
+            }
             for _ in 0..count {
                 let _name = r.fstring()?;
                 let _ = read_format_arg(r, cx, depth + 1)?;
@@ -783,6 +828,12 @@ fn read_ftext(r: &mut Reader<'_>, cx: &PropContext<'_>, depth: usize) -> Result<
             let fmt = read_ftext(r, cx, depth + 1)?;
             let count =
                 usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative FText arg count".into()))?;
+            if count > r.remaining() {
+                return Err(IoStoreError::Format(format!(
+                    "FText arg count {count} exceeds remaining {}B",
+                    r.remaining()
+                )));
+            }
             for _ in 0..count {
                 let _ = read_format_arg(r, cx, depth + 1)?;
             }
@@ -1018,6 +1069,12 @@ fn read_tagged_payload(
         "StructProperty" => read_struct_value(r, struct_name, cx, depth + 1)?,
         "ArrayProperty" => {
             let count = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative array count".into()))?;
+            if count > r.remaining() {
+                return Err(IoStoreError::Format(format!(
+                    "tagged array count {count} exceeds remaining {}B",
+                    r.remaining()
+                )));
+            }
             let elem_struct = if inner_type == "StructProperty" {
                 // Tagged StructProperty arrays begin with an inner FPropertyTag describing the element struct.
                 let _aname = read_fname(r, cx)?;
@@ -1041,10 +1098,22 @@ fn read_tagged_payload(
         }
         "MapProperty" => {
             let rem = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative map rem".into()))?;
+            if rem > r.remaining() {
+                return Err(IoStoreError::Format(format!(
+                    "tagged map remove count {rem} exceeds remaining {}B",
+                    r.remaining()
+                )));
+            }
             for _ in 0..rem {
                 let _ = read_tagged_payload(r, inner_type, "", "", "", "", cx, depth + 1)?;
             }
             let count = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative map count".into()))?;
+            if count.checked_mul(2).is_none_or(|n| n > r.remaining()) {
+                return Err(IoStoreError::Format(format!(
+                    "tagged map count {count} exceeds remaining {}B",
+                    r.remaining()
+                )));
+            }
             let mut pairs = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
                 let k = read_tagged_payload(r, inner_type, "", "", "", "", cx, depth + 1)?;

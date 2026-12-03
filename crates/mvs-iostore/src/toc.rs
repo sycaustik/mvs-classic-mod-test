@@ -554,7 +554,9 @@ impl<'a> Reader<'a> {
             Ok(String::from_utf8_lossy(end).into_owned())
         } else {
             let chars = len.unsigned_abs() as usize;
-            let raw = self.take(chars * 2)?;
+            let byte_len =
+                chars.checked_mul(2).ok_or_else(|| IoStoreError::Format("FString length overflow".into()))?;
+            let raw = self.take(byte_len)?;
             let mut u16s: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
             if u16s.last() == Some(&0) {
                 u16s.pop();

@@ -218,11 +218,23 @@ pub fn decompress_block(
             }
             let got = OODLE_EXTRACTOR.with(|cell| {
                 let mut ex = cell.borrow_mut();
-                let res = ex.read_from_slice(src, &mut out);
-                if res.is_err() {
-                    *ex = oozextract::Extractor::new();
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ex.read_from_slice(src, &mut out))) {
+                    Ok(res) => {
+                        if res.is_err() {
+                            *ex = oozextract::Extractor::new();
+                        }
+                        res.map_err(|e| format!("{e}"))
+                    }
+                    Err(payload) => {
+                        *ex = oozextract::Extractor::new();
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("unknown panic");
+                        Err(format!("panic: {msg}"))
+                    }
                 }
-                res
             });
             let got = got.map_err(|e| IoStoreError::Decompress(format!("oodle (oozextract): {e}")))?;
             if got != uncompressed_size {

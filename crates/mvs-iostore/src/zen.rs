@@ -354,7 +354,7 @@ impl ZenPackageHeader {
             let ei = (idx - 1) as usize;
             return Some(self.export_object_path(ei, global));
         }
-        let ii = (-idx - 1) as usize;
+        let ii = (idx.unsigned_abs() - 1) as usize;
         let poi = *self.imports.get(ii)?;
         Some(self.resolve_index(poi, global))
     }

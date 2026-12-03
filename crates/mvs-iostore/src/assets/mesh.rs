@@ -168,6 +168,12 @@ pub fn read_skeletal_mesh(
 
     let mat_count = usize::try_from(r.i32()?)
         .map_err(|_| IoStoreError::Format(format!("{path}: negative SkeletalMaterials count")))?;
+    if mat_count > 4096 || mat_count.checked_mul(32).is_none_or(|n| n > r.remaining()) {
+        return Err(IoStoreError::Format(format!(
+            "{path}: implausible SkeletalMaterials count {mat_count} (remaining {}B)",
+            r.remaining()
+        )));
+    }
     let mut materials = Vec::with_capacity(mat_count);
     for _ in 0..mat_count {
         let mat_idx = r.i32()?;
@@ -193,6 +199,9 @@ pub fn read_skeletal_mesh(
 
     let lod_count =
         usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format(format!("{path}: negative LODRenderData count")))?;
+    if lod_count > 32 {
+        return Err(IoStoreError::Format(format!("{path}: implausible LODRenderData count {lod_count}")));
+    }
     let mut lods = Vec::with_capacity(lod_count);
     for li in 0..lod_count {
         let lod = read_lod_render_data(&mut r, &path, li, has_vertex_colors, package_id, set, (raw, cx.hdr), opts)?;
@@ -219,6 +228,12 @@ fn read_lod_render_data(
     let strip = StripFlags::read(r)?;
     let sec_count = usize::try_from(r.i32()?)
         .map_err(|_| IoStoreError::Format(format!("{path}: LOD {li}: negative section count")))?;
+    if sec_count > 4096 || sec_count.checked_mul(32).is_none_or(|n| n > r.remaining()) {
+        return Err(IoStoreError::Format(format!(
+            "{path}: LOD {li}: implausible section count {sec_count} (remaining {}B)",
+            r.remaining()
+        )));
+    }
     let mut sections = Vec::with_capacity(sec_count);
     for _ in 0..sec_count {
         sections.push(read_render_section(r, path, li, opts)?);
@@ -302,6 +317,12 @@ fn read_render_section(r: &mut Reader<'_>, path: &str, li: usize, opts: MeshRead
     if opts.cloth_mapping_lods_2d {
         let lod_arrays = usize::try_from(r.i32()?)
             .map_err(|_| IoStoreError::Format(format!("{path}: LOD {li}: negative ClothMappingDataLODs")))?;
+        if lod_arrays.checked_mul(4).is_none_or(|n| n > r.remaining()) {
+            return Err(IoStoreError::Format(format!(
+                "{path}: LOD {li}: implausible ClothMappingDataLODs count {lod_arrays} (remaining {}B)",
+                r.remaining()
+            )));
+        }
         for _ in 0..lod_arrays {
             let n = usize::try_from(r.i32()?)
                 .map_err(|_| IoStoreError::Format(format!("{path}: LOD {li}: negative ClothMappingData")))?;
@@ -397,6 +418,9 @@ fn read_static_vertex_buffer(r: &mut Reader<'_>, path: &str, li: usize) -> Resul
     let strip = StripFlags::read(r)?;
     let tex_coords = usize::try_from(r.i32()?)
         .map_err(|_| IoStoreError::Format(format!("{path}: LOD {li}: negative NumTexCoords")))?;
+    if tex_coords > 16 {
+        return Err(IoStoreError::Format(format!("{path}: LOD {li}: implausible NumTexCoords {tex_coords}")));
+    }
     let vertices = usize::try_from(r.i32()?)
         .map_err(|_| IoStoreError::Format(format!("{path}: LOD {li}: negative NumVertices")))?;
     let full_precision_uvs = r.bool_u32()?;
@@ -437,6 +461,11 @@ fn read_skin_weight_buffer(
     let strip = StripFlags::read(r)?;
     let variable_bones_per_vertex = r.bool_u32()?;
     let max_bone_influences = r.u32()? as usize;
+    if max_bone_influences > 64 {
+        return Err(IoStoreError::Format(format!(
+            "{path}: LOD {li}: implausible MaxBoneInfluences {max_bone_influences}"
+        )));
+    }
     let num_bones = r.u32()? as usize;
     let vertices = r.u32()? as usize;
     let use_16bit_bone_index = r.bool_u32()?;

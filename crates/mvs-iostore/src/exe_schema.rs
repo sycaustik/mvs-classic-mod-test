@@ -1059,8 +1059,7 @@ fn find_class_callee_and_names(
                         && let Some(name) = pe.read_utf16_ident_va(va2, 128)
                     {
                         let rcx_locked = rcx_opt.is_some_and(|rcx| pe.va_to_rva(va3) == Some(rcx));
-                        let entry = matches_per_cand[ci].get(&canon0);
-                        if entry.is_none() || (rcx_locked && !entry.unwrap().1) {
+                        if matches_per_cand[ci].get(&canon0).is_none_or(|e| rcx_locked && !e.1) {
                             matches_per_cand[ci].insert(canon0, (name, rcx_locked));
                         }
                     }
