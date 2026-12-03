@@ -51,6 +51,8 @@ pub struct ZenPackageHeader {
     pub imported_package_names: Vec<String>,
     /// UE 5.0–5.2 `GraphData` referenced `FPackageId`s (when present between `GraphDataOffset` and `HeaderSize`).
     pub graph_imported_package_ids: Vec<u64>,
+    /// Exact chunk-relative byte offset of each export decoded from `ExportBundleEntries` (`CommandType::Serialize`).
+    pub export_bundle_offsets: Vec<Option<u64>>,
 }
 
 /// Resolved top-level export metadata from a Zen Package.
@@ -88,7 +90,7 @@ impl ZenPackageHeader {
 
         // Auto-detect UE 5.3+ (52 bytes: dep headers, dep entries, imported package names at 40..52) vs UE 5.0-5.2
         // (44 bytes: GraphDataOffset at 40..44).
-        let (summary_version, after_summary, imported_pkg_names_off, graph_data_off) = if data.len()
+        let (summary_version, after_summary, imported_pkg_names_off, graph_data_off, bundle_end_off) = if data.len()
             >= SUMMARY_UE53_SIZE
         {
             let dep_hdr = i32::from_le_bytes(data[40..44].try_into().unwrap());
@@ -98,13 +100,14 @@ impl ZenPackageHeader {
             let looks_53 =
                 dep_hdr >= export_bundle_entries_offset && dep_hdr <= dep_ent && dep_ent <= imp_pkg && imp_pkg <= hs;
             if looks_53 {
-                (ZenSummaryVersion::Ue53Plus, SUMMARY_UE53_SIZE, Some(imp_pkg as usize), None)
+                (ZenSummaryVersion::Ue53Plus, SUMMARY_UE53_SIZE, Some(imp_pkg as usize), None, Some(dep_hdr as usize))
             } else {
-                (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE, None, usize::try_from(dep_hdr).ok())
+                let g = usize::try_from(dep_hdr).ok();
+                (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE, None, g, g)
             }
         } else {
-            let g_off = i32::from_le_bytes(data[40..44].try_into().unwrap());
-            (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE, None, usize::try_from(g_off).ok())
+            let g = usize::try_from(i32::from_le_bytes(data[40..44].try_into().unwrap())).ok();
+            (ZenSummaryVersion::Ue50To52, SUMMARY_UE50_SIZE, None, g, g)
         };
 
         let mut pos = after_summary;
@@ -198,6 +201,32 @@ impl ZenPackageHeader {
             });
         }
 
+        // Parse FExportBundleEntry[] (8 bytes each: LocalExportIndex: u32, CommandType: u32) between
+        // ExportBundleEntriesOffset and GraphDataOffset / DependencyBundleHeadersOffset.
+        let mut export_bundle_offsets = vec![None; exports.len()];
+        let bundle_end = bundle_end_off.unwrap_or(header_size as usize).min(header_size as usize);
+        if bundle_end > bundle_start && (bundle_end - bundle_start).is_multiple_of(8) && !exports.is_empty() {
+            let mut valid = true;
+            let mut cursor = u64::from(header_size);
+            let mut seen_serialize = 0usize;
+            for chunk in data[bundle_start..bundle_end].as_chunks::<8>().0 {
+                let local_idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+                let cmd = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                if local_idx >= exports.len() || cmd > 1 {
+                    valid = false;
+                    break;
+                }
+                if cmd == 1 {
+                    export_bundle_offsets[local_idx] = Some(cursor);
+                    cursor = cursor.saturating_add(exports[local_idx].cooked_serial_size);
+                    seen_serialize += 1;
+                }
+            }
+            if !valid || seen_serialize != exports.len() {
+                export_bundle_offsets.fill(None);
+            }
+        }
+
         // UE 5.3+ stores ImportedPackageNames as an FNameBatchLoader or array of package names at the tail of the header.
         let mut imported_package_names = Vec::new();
         if let Some(off) = imported_pkg_names_off
@@ -234,6 +263,7 @@ impl ZenPackageHeader {
             exports,
             imported_package_names,
             graph_imported_package_ids,
+            export_bundle_offsets,
         })
     }
 
@@ -269,30 +299,48 @@ impl ZenPackageHeader {
         MappedName { raw_index, number }.resolve(Some(&self.names), global.map(|g| &g.names))
     }
 
+    /// Rebases a legacy cooked `.uasset` offset (`>= cooked_header_size`) into the Zen package chunk (`header_size + ...`).
+    pub fn rebase_cooked_offset(&self, cooked_offset: i64) -> Option<usize> {
+        if self.cooked_header_size > 0 && cooked_offset >= i64::from(self.cooked_header_size) {
+            let rel = (cooked_offset - i64::from(self.cooked_header_size)) as usize;
+            (self.header_size as usize).checked_add(rel)
+        } else {
+            usize::try_from(cooked_offset).ok()
+        }
+    }
+
     /// Returns the raw serialized byte slice for export `export_idx` within the package chunk `raw`.
     ///
-    /// In UE5 cooked Zen packages `cooked_serial_offset` starts at `0` relative to `header_size`; if a writer stored
-    /// chunk-absolute offsets (`>= header_size`), those are handled transparently as well.
+    /// Uses `ExportBundleEntries` serialize order when present, otherwise rebases `cooked_serial_offset` from
+    /// `cooked_header_size` to `header_size` (falling back to `header_size + cooked_serial_offset` for zero-based
+    /// offsets).
     pub fn export_data_slice<'a>(&self, raw: &'a [u8], export_idx: usize) -> Result<&'a [u8]> {
         let exp = self
             .exports
             .get(export_idx)
             .ok_or_else(|| IoStoreError::NotFound(format!("ZenPackage export {export_idx} out of range")))?;
-        let base = self
-            .exports
-            .iter()
-            .map(|e| e.cooked_serial_offset)
-            .min()
-            .filter(|&m| m >= u64::from(self.header_size))
-            .map_or(self.header_size as usize, |_| 0);
-        let start = base
-            .checked_add(exp.cooked_serial_offset as usize)
-            .ok_or_else(|| IoStoreError::Format("export offset overflow".into()))?;
+        let start = if let Some(off) = self.export_bundle_offsets.get(export_idx).copied().flatten() {
+            off as usize
+        } else if self.cooked_header_size > 0 && exp.cooked_serial_offset >= u64::from(self.cooked_header_size) {
+            (self.header_size as usize)
+                .checked_add((exp.cooked_serial_offset - u64::from(self.cooked_header_size)) as usize)
+                .ok_or_else(|| IoStoreError::Format("export offset overflow".into()))?
+        } else {
+            (self.header_size as usize)
+                .checked_add(exp.cooked_serial_offset as usize)
+                .ok_or_else(|| IoStoreError::Format("export offset overflow".into()))?
+        };
         let end = start
             .checked_add(exp.cooked_serial_size as usize)
             .ok_or_else(|| IoStoreError::Format("export size overflow".into()))?;
         raw.get(start..end).ok_or_else(|| {
-            IoStoreError::Format(format!("export {export_idx} slice {start}..{end} out of bounds (len {})", raw.len()))
+            IoStoreError::Format(format!(
+                "export {export_idx} slice {start}..{end} out of bounds (len {}, hdr={}, cooked_hdr={}, raw_off={})",
+                raw.len(),
+                self.header_size,
+                self.cooked_header_size,
+                exp.cooked_serial_offset
+            ))
         })
     }
 
@@ -480,5 +528,62 @@ mod tests {
         assert_eq!(exps[0].name, "character_marceline");
         assert_eq!(exps[0].class_path, "/Script/MultiVersus.CharacterData");
         assert!(exps[0].is_top_level);
+    }
+
+    #[test]
+    fn rebases_ue52_cooked_header_and_bundle_entries() {
+        // Build a UE 5.2 (44-byte summary) 2-export ZenPackage where cooked_header_size (1000) > header_size,
+        // and ExportBundleEntries serializes export 1 before export 0.
+        let names = encode_name_batch(&["/Game/Test/Multi", "Exp0", "Exp1"]);
+        let imp_off = SUMMARY_UE50_SIZE + names.len();
+        let exp_off = imp_off;
+        let bundle_off = exp_off + 2 * EXPORT_ENTRY_SIZE;
+        let graph_off = bundle_off + 4 * 8; // 2 Create + 2 Serialize entries
+        let header_size = graph_off;
+        let cooked_header_size = 1000u32;
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u32.to_le_bytes()); // bHasVersioningInfo
+        buf.extend_from_slice(&(header_size as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&cooked_header_size.to_le_bytes());
+        buf.extend_from_slice(&(imp_off as i32).to_le_bytes());
+        buf.extend_from_slice(&(imp_off as i32).to_le_bytes());
+        buf.extend_from_slice(&(exp_off as i32).to_le_bytes());
+        buf.extend_from_slice(&(bundle_off as i32).to_le_bytes());
+        buf.extend_from_slice(&(graph_off as i32).to_le_bytes());
+        assert_eq!(buf.len(), SUMMARY_UE50_SIZE);
+
+        buf.extend_from_slice(&names);
+        // Export 0: cooked_serial_offset = 1006, size = 4
+        // Export 1: cooked_serial_offset = 1000, size = 6
+        for (off, sz, name_idx) in [(1006u64, 4u64, 1u32), (1000u64, 6u64, 2u32)] {
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&sz.to_le_bytes());
+            buf.extend_from_slice(&name_idx.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            for _ in 0..4 {
+                buf.extend_from_slice(&PackageObjectIndex::NULL.0.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 4]);
+        }
+        // ExportBundleEntries: Create 1, Create 0, Serialize 1 (6 bytes), Serialize 0 (4 bytes)
+        for (idx, cmd) in [(1u32, 0u32), (0, 0), (1, 1), (0, 1)] {
+            buf.extend_from_slice(&idx.to_le_bytes());
+            buf.extend_from_slice(&cmd.to_le_bytes());
+        }
+        assert_eq!(buf.len(), header_size);
+        buf.extend_from_slice(b"EXP1!!");
+        buf.extend_from_slice(b"EXP0");
+
+        let hdr = ZenPackageHeader::parse(&buf).unwrap();
+        assert_eq!(hdr.summary_version, ZenSummaryVersion::Ue50To52);
+        assert_eq!(hdr.export_data_slice(&buf, 1).unwrap(), b"EXP1!!");
+        assert_eq!(hdr.export_data_slice(&buf, 0).unwrap(), b"EXP0");
+        assert_eq!(hdr.rebase_cooked_offset(1006), Some(header_size + 6));
     }
 }

@@ -1,10 +1,11 @@
 //! UE5 `UTexture2D` / `UTextureCube` cooked platform data parser, resolving both inline mips and external IoStore
 //! `.ubulk` / `.uptnl` bulk chunks into raw GPU mip payloads ready for MVS Classic `MVTX` encoding.
 
-use crate::assets::bulk::{BulkPlace, StripFlags, read_bulk_data, read_fname, resolve_bulk_bytes};
+use crate::assets::bulk::{BulkPlace, StripFlags, read_bulk_data, read_fname, resolve_bulk_bytes_in_pkg};
 use crate::container::IoStoreSet;
 use crate::props::{PropContext, UeValue, read_export_object};
 use crate::toc::{ChunkType, Reader};
+use crate::zen::ZenPackageHeader;
 use crate::{IoStoreError, Result};
 
 /// One decoded cooked mip level of a UE5 texture.
@@ -88,7 +89,7 @@ pub fn read_texture(
         // platform data directly and stop once decoded.
         let _skip_offset = r.i64()?;
         if result.is_none() {
-            let plat = read_platform_data(&mut r, &path, package_id, set)?;
+            let plat = read_platform_data(&mut r, &path, package_id, set, raw, cx.hdr)?;
             result = Some(UeTexture {
                 path: path.clone(),
                 pixel_format: plat.pixel_format,
@@ -125,6 +126,8 @@ fn read_platform_data(
     path: &str,
     package_id: u64,
     set: Option<&IoStoreSet>,
+    pkg_raw: &[u8],
+    pkg_hdr: &ZenPackageHeader,
 ) -> Result<PlatformData> {
     // UE5.0+ FTexturePlatformData starts with 16-byte zeroed PlaceholderDerivedData before SizeX, SizeY, PackedData,
     // PixelFormatString. Detect and skip when the leading 16 bytes are zero and valid positive dimensions follow.
@@ -179,7 +182,7 @@ fn read_platform_data(
                 ..
             }
         );
-        let bytes = resolve_bulk_bytes(&place, package_id, set)
+        let bytes = resolve_bulk_bytes_in_pkg(&place, package_id, set, Some((pkg_raw, pkg_hdr)))
             .map_err(|e| IoStoreError::Format(format!("{path}: mip {mi}: {e}")))?;
         mips.push(UeTextureMip {
             width: u32::try_from(mw).unwrap_or(0),

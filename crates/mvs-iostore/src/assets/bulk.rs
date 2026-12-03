@@ -86,6 +86,8 @@ pub enum BulkPlace {
     Inline(Vec<u8>),
     /// Stored in an IoStore chunk (`BulkData`, `OptionalBulkData`, or `MemoryMappedBulkData`) at `offset..offset+size`.
     Chunk { chunk_type: ChunkType, offset: u64, size: usize },
+    /// Stored at the end of the owning `.uasset` Zen package chunk (`PAYLOAD_AT_END_OF_FILE` without separate file).
+    EndOfPackage { offset_in_file: i64, size: usize },
     /// Empty / zero-byte payload.
     Empty,
 }
@@ -133,9 +135,7 @@ pub(crate) fn read_bulk_data(r: &mut Reader<'_>) -> Result<(BulkDataHeader, Bulk
         let bytes = r.take(size)?.to_vec();
         BulkPlace::Inline(bytes)
     } else {
-        let offset = u64::try_from(offset_in_file)
-            .map_err(|_| IoStoreError::Format(format!("negative trailing bulk offset {offset_in_file}")))?;
-        BulkPlace::Chunk { chunk_type: ChunkType::BulkData, offset, size }
+        BulkPlace::EndOfPackage { offset_in_file, size }
     };
 
     Ok((hdr, place))
@@ -144,9 +144,38 @@ pub(crate) fn read_bulk_data(r: &mut Reader<'_>) -> Result<(BulkDataHeader, Bulk
 /// Materializes the payload bytes of a [`BulkPlace`], reading the companion IoStore bulk chunk for `package_id` when
 /// needed.
 pub fn resolve_bulk_bytes(place: &BulkPlace, package_id: u64, set: Option<&IoStoreSet>) -> Result<Vec<u8>> {
+    resolve_bulk_bytes_in_pkg(place, package_id, set, None)
+}
+
+/// Materializes a [`BulkPlace`], also supporting `PAYLOAD_AT_END_OF_FILE` data stored inside the owning `.uasset`
+/// chunk `pkg = Some((raw, hdr))`.
+pub fn resolve_bulk_bytes_in_pkg(
+    place: &BulkPlace,
+    package_id: u64,
+    set: Option<&IoStoreSet>,
+    pkg: Option<(&[u8], &ZenPackageHeader)>,
+) -> Result<Vec<u8>> {
     match place {
         BulkPlace::Empty => Ok(Vec::new()),
         BulkPlace::Inline(b) => Ok(b.clone()),
+        BulkPlace::EndOfPackage { offset_in_file, size } => {
+            if let Some((raw, hdr)) = pkg
+                && let Some(start) = hdr.rebase_cooked_offset(*offset_in_file)
+                && let Some(end) = start.checked_add(*size)
+                && let Some(slice) = raw.get(start..end)
+            {
+                return Ok(slice.to_vec());
+            }
+            // Fallback: try external BulkData chunk if offset wasn't inside the owning package chunk.
+            let offset = u64::try_from(*offset_in_file)
+                .map_err(|_| IoStoreError::Format(format!("negative trailing bulk offset {offset_in_file}")))?;
+            resolve_bulk_bytes_in_pkg(
+                &BulkPlace::Chunk { chunk_type: ChunkType::BulkData, offset, size: *size },
+                package_id,
+                set,
+                None,
+            )
+        }
         BulkPlace::Chunk { chunk_type, offset, size } => {
             let set = set.ok_or_else(|| {
                 IoStoreError::NotFound(format!("external {chunk_type:?} bulk chunk requires an open IoStoreSet"))

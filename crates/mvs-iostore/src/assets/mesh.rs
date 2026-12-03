@@ -3,12 +3,14 @@
 //! streamed IoStore `.ubulk` LODs.
 
 use crate::assets::bulk::{
-    StripFlags, UeBoxSphereBounds, read_bulk_array, read_bulk_data, read_fname, resolve_bulk_bytes, skip_fixed_array,
+    StripFlags, UeBoxSphereBounds, read_bulk_array, read_bulk_data, read_fname, resolve_bulk_bytes_in_pkg,
+    skip_fixed_array,
 };
 use crate::assets::skeleton::{UeReferenceSkeleton, read_reference_skeleton};
 use crate::container::IoStoreSet;
 use crate::props::{PropContext, UeValue, read_export_object};
 use crate::toc::Reader;
+use crate::zen::ZenPackageHeader;
 use crate::{IoStoreError, Result};
 
 /// Format flags distinguishing UE 5.0–5.4 `USkeletalMesh` serialization variants.
@@ -193,7 +195,7 @@ pub fn read_skeletal_mesh(
         usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format(format!("{path}: negative LODRenderData count")))?;
     let mut lods = Vec::with_capacity(lod_count);
     for li in 0..lod_count {
-        let lod = read_lod_render_data(&mut r, &path, li, has_vertex_colors, package_id, set, opts)?;
+        let lod = read_lod_render_data(&mut r, &path, li, has_vertex_colors, package_id, set, (raw, cx.hdr), opts)?;
         if let Some(mut lod) = lod {
             lod.screen_size = lod_screen_sizes.get(li).copied().unwrap_or(0.0);
             lods.push(lod);
@@ -203,6 +205,7 @@ pub fn read_skeletal_mesh(
     Ok(UeSkeletalMesh { path, bounds, materials, ref_skeleton, lods })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_lod_render_data(
     r: &mut Reader<'_>,
     path: &str,
@@ -210,6 +213,7 @@ fn read_lod_render_data(
     has_vertex_colors: bool,
     package_id: u64,
     set: Option<&IoStoreSet>,
+    pkg: (&[u8], &ZenPackageHeader),
     opts: MeshReadOptions,
 ) -> Result<Option<UeSkelMeshLod>> {
     let strip = StripFlags::read(r)?;
@@ -241,7 +245,7 @@ fn read_lod_render_data(
             read_streamed_lod_buffers(r, path, li, has_vertex_colors, opts)?
         } else {
             let (_hdr, place) = read_bulk_data(r)?;
-            let streamed_bytes = resolve_bulk_bytes(&place, package_id, set)?;
+            let streamed_bytes = resolve_bulk_bytes_in_pkg(&place, package_id, set, Some(pkg))?;
             let mut sr = Reader::new(&streamed_bytes);
             read_streamed_lod_buffers(&mut sr, path, li, has_vertex_colors, opts)?
         };
@@ -263,7 +267,7 @@ fn read_lod_render_data(
         read_streamed_lod_buffers(r, path, li, has_vertex_colors, opts)?
     } else {
         let (_hdr, place) = read_bulk_data(r)?;
-        let streamed_bytes = resolve_bulk_bytes(&place, package_id, set)?;
+        let streamed_bytes = resolve_bulk_bytes_in_pkg(&place, package_id, set, Some(pkg))?;
         let mut sr = Reader::new(&streamed_bytes);
         read_streamed_lod_buffers(&mut sr, path, li, has_vertex_colors, opts)?
     };

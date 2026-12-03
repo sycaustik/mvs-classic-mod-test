@@ -103,7 +103,7 @@ pub fn extract_usmap_from_exe_bytes(exe: &[u8]) -> Result<ExeSchemaReport> {
     // 3. Locate ConstructUClass via FClassRegisterCompiledInInfo entries in .rdata/.data.
     let class_candidates: Vec<u32> =
         top_callees.iter().copied().filter(|&c| Some(c) != enum_callee && c != struct_callee).collect();
-    let (class_callee, class_names_raw, total_class_sites) =
+    let (class_callee, class_names_raw, total_class_sites, rcx_locked) =
         find_class_callee_and_names(&pe, &class_candidates, &calls_by_callee)?;
 
     // Determine whether FClassRegisterCompiledInInfo stores C++ prefixes ("UTexture2D", "AActor") and strip them.
@@ -201,7 +201,7 @@ pub fn extract_usmap_from_exe_bytes(exe: &[u8]) -> Result<ExeSchemaReport> {
     let layout_summary = format!(
         "enum({enum_layout_desc}), struct(name+{:#x},super+{:#x},props+{:#x},cnt+{:#x}), \
          prop(flags+{:#x},dim+{:#x}/{}b,off+{:#x}/{}b,sref+{:?},eref+{:?}), \
-         class(deps+{:#x},props+{:#x},{:?},matched={}/{},prefix={}), unresolved_sref={}, map_key_order={}:{}",
+         class(deps+{:#x},props+{:#x},{:?},matched={}/{},rcx={},prefix={}), unresolved_sref={}, map_key_order={}:{}",
         sl.name_off,
         sl.super_func_off,
         sl.prop_array_off,
@@ -218,6 +218,7 @@ pub fn extract_usmap_from_exe_bytes(exe: &[u8]) -> Result<ExeSchemaReport> {
         class_layout.counts_kind,
         class_by_func.len(),
         total_class_sites,
+        rcx_locked,
         strip_prefix,
         unresolved_struct_refs,
         map_key_first_hits,
@@ -535,6 +536,7 @@ fn u64_le(b: &[u8], at: usize) -> Option<u64> {
 struct CallSite {
     caller_rva: u32,
     rdx_rva: u32,
+    rcx_rva: Option<u32>,
 }
 
 fn collect_rdata_rdx_calls(pe: &PeImage<'_>) -> HashMap<u32, Vec<CallSite>> {
@@ -591,26 +593,37 @@ fn collect_rdata_rdx_calls(pe: &PeImage<'_>) -> HashMap<u32, Vec<CallSite>> {
                     }
 
                     // Search backwards within the same function (up to 64 bytes) for the last
-                    // `lea rdx, [rip + disp32]` (`48 8D 15 <disp32>`) pointing into readable data.
+                    // `lea rdx, [rip + disp32]` (`48 8D 15`) and `lea rcx, [rip + disp32]` (`48 8D 0D`)
+                    // pointing into readable data sections.
                     let back_bytes = ((call_rva - local_begin) as usize).min(64).min(rel);
                     let search_start = file_pos - back_bytes;
                     let mut rdx_rva = None;
+                    let mut rcx_rva = None;
                     if file_pos >= search_start + 7 {
                         let mut p = file_pos - 7;
                         loop {
-                            if pe.data[p] == 0x48 && pe.data[p + 1] == 0x8D && pe.data[p + 2] == 0x15 {
-                                let lea_rva = sec.rva + (p - start_off) as u32;
-                                let ld = i32::from_le_bytes([
-                                    pe.data[p + 3],
-                                    pe.data[p + 4],
-                                    pe.data[p + 5],
-                                    pe.data[p + 6],
-                                ]);
-                                if let Ok(tr) = u32::try_from(i64::from(lea_rva) + 7 + i64::from(ld))
-                                    && pe.is_data_rva(tr)
-                                {
-                                    rdx_rva = Some(tr);
-                                    break;
+                            if pe.data[p] == 0x48 && pe.data[p + 1] == 0x8D {
+                                let modrm = pe.data[p + 2];
+                                if (modrm == 0x15 && rdx_rva.is_none()) || (modrm == 0x0D && rcx_rva.is_none()) {
+                                    let lea_rva = sec.rva + (p - start_off) as u32;
+                                    let ld = i32::from_le_bytes([
+                                        pe.data[p + 3],
+                                        pe.data[p + 4],
+                                        pe.data[p + 5],
+                                        pe.data[p + 6],
+                                    ]);
+                                    if let Ok(tr) = u32::try_from(i64::from(lea_rva) + 7 + i64::from(ld))
+                                        && pe.is_data_rva(tr)
+                                    {
+                                        if modrm == 0x15 {
+                                            rdx_rva = Some(tr);
+                                        } else {
+                                            rcx_rva = Some(tr);
+                                        }
+                                        if rdx_rva.is_some() && rcx_rva.is_some() {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             if p == search_start {
@@ -623,7 +636,7 @@ fn collect_rdata_rdx_calls(pe: &PeImage<'_>) -> HashMap<u32, Vec<CallSite>> {
                     if let Some(rdx_rva) = rdx_rva {
                         let callee = pe.follow_thunk(raw_target);
                         if callee != caller_rva {
-                            local.entry(callee).or_default().push(CallSite { caller_rva, rdx_rva });
+                            local.entry(callee).or_default().push(CallSite { caller_rva, rdx_rva, rcx_rva });
                         }
                     }
                     rel += 1;
@@ -1014,37 +1027,42 @@ fn find_class_callee_and_names(
     pe: &PeImage<'_>,
     candidates: &[u32],
     calls_by_callee: &HashMap<u32, Vec<CallSite>>,
-) -> Result<(u32, HashMap<u32, String>, usize)> {
-    // Map every candidate caller RVA -> candidate index for a single O(rdata) pass.
-    let mut caller_to_cand: HashMap<u32, usize> = HashMap::new();
+) -> Result<(u32, HashMap<u32, String>, usize, usize)> {
+    // Map every candidate caller RVA -> (candidate index, optional rcx FClassRegistrationInfo RVA).
+    let mut caller_to_cand: HashMap<u32, (usize, Option<u32>)> = HashMap::new();
     for (ci, &callee) in candidates.iter().enumerate() {
         for s in &calls_by_callee[&callee] {
-            caller_to_cand.entry(s.caller_rva).or_insert(ci);
+            caller_to_cand.entry(s.caller_rva).or_insert((ci, s.rcx_rva));
         }
     }
 
-    let mut matches_per_cand: Vec<HashMap<u32, String>> = vec![HashMap::new(); candidates.len()];
+    // Track `(name, rcx_locked)` per caller; an exact `+0x18 == rcx_rva` match overrides any unlocked match.
+    let mut matches_per_cand: Vec<HashMap<u32, (String, bool)>> = vec![HashMap::new(); candidates.len()];
     for sec in pe.sections.iter().filter(|s| s.readable_data) {
         let start = sec.raw as usize;
         let end = start.saturating_add(sec.raw_size as usize).min(pe.data.len());
-        if end < start + 24 {
+        if end < start + 32 {
             continue;
         }
         let mut off = start;
-        while off + 24 <= end {
+        while off + 32 <= end {
             let va0 = u64_le(pe.data, off).unwrap_or(0);
             if let Some(rva0) = pe.va_to_rva(va0) {
                 let canon0 = pe.follow_thunk(rva0);
-                if let Some(&ci) = caller_to_cand.get(&canon0) {
+                if let Some(&(ci, rcx_opt)) = caller_to_cand.get(&canon0) {
                     let va1 = u64_le(pe.data, off + 8).unwrap_or(0);
                     let va2 = u64_le(pe.data, off + 16).unwrap_or(0);
+                    let va3 = u64_le(pe.data, off + 24).unwrap_or(0);
+                    // Windows UE FClassRegisterCompiledInInfo::Name is always UTF-16LE (const TCHAR*).
                     if let Some(rva1) = pe.va_to_rva(va1)
                         && pe.is_exec_rva(rva1)
-                        && let Some(name) = pe
-                            .read_utf16_ident_va(va2, 128)
-                            .or_else(|| pe.read_cstr_va(va2, 128).filter(|s| looks_like_ident(s)).map(str::to_owned))
+                        && let Some(name) = pe.read_utf16_ident_va(va2, 128)
                     {
-                        matches_per_cand[ci].entry(canon0).or_insert(name);
+                        let rcx_locked = rcx_opt.is_some_and(|rcx| pe.va_to_rva(va3) == Some(rcx));
+                        let entry = matches_per_cand[ci].get(&canon0);
+                        if entry.is_none() || (rcx_locked && !entry.unwrap().1) {
+                            matches_per_cand[ci].insert(canon0, (name, rcx_locked));
+                        }
                     }
                 }
             }
@@ -1052,26 +1070,29 @@ fn find_class_callee_and_names(
         }
     }
 
-    let (best_ci, best_map) = matches_per_cand
+    let (best_ci, best_raw) = matches_per_cand
         .into_iter()
         .enumerate()
         .max_by_key(|(_, m)| {
-            let has_anchor = m.values().any(|n| {
+            let has_anchor = m.values().any(|(n, _)| {
                 matches!(
                     n.as_str(),
                     "UTexture2D" | "Texture2D" | "UMaterialInstance" | "MaterialInstance" | "USkeletalMesh"
                 )
             });
-            (usize::from(has_anchor), m.len())
+            let locked = m.values().filter(|(_, l)| *l).count();
+            (usize::from(has_anchor), locked, m.len())
         })
         .ok_or_else(|| IoStoreError::Format("could not locate UE5 ConstructUClass".into()))?;
 
-    if best_map.is_empty() {
+    if best_raw.is_empty() {
         return Err(IoStoreError::Format("no FClassRegisterCompiledInInfo records matched any ConstructUClass".into()));
     }
+    let rcx_locked = best_raw.values().filter(|(_, l)| *l).count();
+    let best_map: HashMap<u32, String> = best_raw.into_iter().map(|(k, (n, _))| (k, n)).collect();
     let callee = candidates[best_ci];
     let total = calls_by_callee[&callee].len();
-    Ok((callee, best_map, total))
+    Ok((callee, best_map, total, rcx_locked))
 }
 
 fn detect_class_prefix(raw_names: &HashMap<u32, String>) -> bool {
