@@ -1026,6 +1026,15 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.peek().is_some_and(|a| a == "--import-relaunch-char") {
+        return match mvs_import::relaunch::run_import_relaunch_char(args.skip(1).collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mvs: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let a = match parse(args) {
         Ok(a) => a,
         Err(e) => {
