@@ -152,6 +152,55 @@ pub fn read_export_object(raw: &[u8], export_idx: usize, cx: &PropContext<'_>) -
     read_object_properties(slice, &class_name, flags, cx)
 }
 
+/// Deserializes export `export_idx` returning all top-level properties read before any trailing field error.
+pub fn read_export_object_partial(
+    raw: &[u8],
+    export_idx: usize,
+    cx: &PropContext<'_>,
+) -> Result<(IndexMap<String, UeValue>, Option<String>)> {
+    let slice = cx.hdr.export_data_slice(raw, export_idx)?;
+    let class_name = cx.hdr.export_class_short_name(export_idx, cx.global);
+    let mut r = Reader::new(slice);
+    if !cx.hdr.is_unversioned() {
+        return read_tagged_struct(&mut r, cx, 0).map(|m| (m, None));
+    }
+    let usmap = cx.usmap.ok_or_else(|| {
+        IoStoreError::Format(format!("cannot deserialize unversioned struct {class_name} without a .usmap"))
+    })?;
+    let (hdr, consumed) = UnversionedHeader::read(&r.data[r.pos..])?;
+    r.pos += consumed;
+    let slots = usmap
+        .flattened_slots(&class_name)
+        .ok_or_else(|| IoStoreError::Format(format!("struct {class_name:?} not found in .usmap")))?;
+    let mut out: IndexMap<String, UeValue> = IndexMap::new();
+    for (slot_idx, is_zero) in hdr.entries {
+        let Some(Some((prop, dim))) = slots.get(slot_idx) else {
+            return Ok((out, Some(format!("unversioned slot {slot_idx} missing in {class_name}"))));
+        };
+        let val = if is_zero {
+            zero_value(&prop.ty, usmap)
+        } else {
+            match read_unversioned_value(&mut r, &prop.ty, cx, 1) {
+                Ok(v) => v,
+                Err(e) => return Ok((out, Some(format!("{class_name}.{} ({:?}): {e}", prop.name, prop.ty)))),
+            }
+        };
+        if prop.array_size > 1 {
+            let entry = out
+                .entry(prop.name.clone())
+                .or_insert_with(|| UeValue::Array(vec![zero_value(&prop.ty, usmap); usize::from(prop.array_size)]));
+            if let UeValue::Array(arr) = entry
+                && let Some(cell) = arr.get_mut(usize::from(*dim))
+            {
+                *cell = val;
+            }
+        } else {
+            out.insert(prop.name.clone(), val);
+        }
+    }
+    Ok((out, None))
+}
+
 /// Deserializes a `UObject`'s properties (unversioned or tagged) plus optional non-CDO `ObjectGuid` from `export_data`.
 pub fn read_object_properties(
     export_data: &[u8],

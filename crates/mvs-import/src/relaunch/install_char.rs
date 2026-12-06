@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::{IndexMap, IndexSet};
-use mvs_data::fighter::{LookMeshes, Section, Segment, SkinLook, SkinLookAudio, Slot, SubMesh};
+use mvs_data::fighter::{
+    Component, LookMeshes, Notify, NotifyTick, Section, Segment, SkinLook, SkinLookAudio, Slot, SubMesh,
+};
+use mvs_data::value::{Props as DataProps, Value as DataValue};
 use mvs_data::{CharData, CustomCharMeta};
 use mvs_iostore::assets::anim::read_anim_sequence;
 use mvs_iostore::assets::material::read_material_instance;
@@ -16,7 +19,7 @@ use mvs_iostore::assets::mesh::{MeshReadOptions, read_skeletal_mesh};
 use mvs_iostore::assets::skeleton::{UeReferenceSkeleton, read_skeleton};
 use mvs_iostore::assets::texture::read_texture;
 use mvs_iostore::assets::{UeMaterialInstance, UeSkeletalMesh};
-use mvs_iostore::props::{UeValue, read_export_object};
+use mvs_iostore::props::{UeValue, read_export_object, read_export_object_partial};
 use mvs_iostore::{InspectOptions, PropContext, ZenPackageHeader, open_relaunch_mount};
 use mvs_material::menuscene::{
     MontageSection, MontageSegment, PodiumFighter, PodiumFighterSkins, SceneData, SceneMontage, level_suffix,
@@ -375,13 +378,24 @@ pub fn install_relaunch_character(
                     }
                 }
                 "PfgFixedAnimDataAsset" => {
-                    if fad_probes.len() < 4 {
+                    if fad_probes.len() < 6 {
                         let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
                         let name = asset_short(&obj_path);
-                        match catch_res(|| read_export_object(&raw, exp.index, &cx)) {
-                            Ok(obj) => {
-                                let keys: Vec<&str> = obj.props.keys().map(String::as_str).collect();
-                                fad_probes.push(format!("{name}: OK props={keys:?}"));
+                        match catch_res(|| read_export_object_partial(&raw, exp.index, &cx)) {
+                            Ok((props, trailing_err)) => {
+                                let keys: Vec<&str> = props.keys().map(String::as_str).collect();
+                                let n_count =
+                                    props.get("NotifyData").and_then(UeValue::as_array).map_or(0, |a| a.len());
+                                let first_n = props
+                                    .get("NotifyData")
+                                    .and_then(UeValue::as_array)
+                                    .and_then(|a| a.first())
+                                    .and_then(UeValue::as_struct)
+                                    .map(|m| m.keys().map(String::as_str).collect::<Vec<_>>())
+                                    .unwrap_or_default();
+                                fad_probes.push(format!(
+                                    "{name}: props={keys:?}, NotifyData={n_count} (first_keys={first_n:?}), tail_err={trailing_err:?}"
+                                ));
                             }
                             Err(e) => {
                                 fad_probes.push(format!("{name}: ERR {e}"));
@@ -937,6 +951,18 @@ fn is_visible_submesh(key: &str, mesh_path: &str, mesh_meta: &IndexMap<String, U
     mesh_meta.get(mesh_path).is_some_and(|m| m.ref_skeleton.bones.len() > 100 && !m.lods.is_empty())
 }
 
+fn find_demon_form_mesh(mesh_meta: &IndexMap<String, UeSkeletalMesh>) -> Option<String> {
+    mesh_meta
+        .iter()
+        .find(|(path, m)| {
+            let low = path.to_ascii_lowercase();
+            (low.contains("_b_skelmesh") || low.contains("bat_skelmesh") || low.contains("demon"))
+                && m.ref_skeleton.bones.len() > 100
+                && !m.lods.is_empty()
+        })
+        .map(|(p, _)| p.clone())
+}
+
 #[derive(Clone, Debug, Default)]
 struct MoveSlot {
     is_air: bool,
@@ -1039,6 +1065,11 @@ fn collect_branch_move_slots(cd: &CharData) -> IndexMap<String, MoveSlot> {
     slots
 }
 
+fn is_banned_dash_attack(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("attack_dash") || low.contains("dash_attack")
+}
+
 fn pick_montage_for_slot<'a>(
     montages: &'a [DecodedMontage],
     mname: &str,
@@ -1047,8 +1078,9 @@ fn pick_montage_for_slot<'a>(
     if let Some(sl) = slot {
         let btn = sl.button.to_ascii_lowercase();
         let dir = sl.direction.to_ascii_lowercase();
-        let is_attack = btn.contains("attack") || btn.contains("normal");
+        // Check `special` BEFORE `attack` because UE's enum is `EActionButton::AB_SpecialAttack`!
         let is_special = btn.contains("special");
+        let is_attack = !is_special && (btn.contains("attack") || btn.contains("normal"));
         let is_evade = btn.contains("evade") || btn.contains("dodge");
         let is_taunt = btn.contains("taunt");
         let is_up = dir.contains("up");
@@ -1058,14 +1090,40 @@ fn pick_montage_for_slot<'a>(
 
         let find_exact = |needles: &[&str]| -> Option<&'a DecodedMontage> {
             for needle in needles {
-                if let Some(m) = montages.iter().find(|m| m.asset_name.to_ascii_lowercase().contains(needle)) {
+                if let Some(m) = montages.iter().find(|m| {
+                    let low = m.asset_name.to_ascii_lowercase();
+                    !is_banned_dash_attack(&low) && low.contains(needle)
+                }) {
                     return Some(m);
                 }
             }
             None
         };
 
-        if is_attack && !sl.is_air {
+        if is_special {
+            let prefs: &[&str] = if sl.is_air {
+                if is_up {
+                    &["air_special_up", "special_air_up", "special_up"]
+                } else if is_down {
+                    &["air_special_down", "special_air_down", "special_down"]
+                } else if is_side {
+                    &["air_special_forward_intro", "air_special_forward", "special_forward"]
+                } else {
+                    &["air_neutral_special", "air_special_neutral", "special_forward_intro", "special"]
+                }
+            } else if is_up {
+                &["attack_special_up_intro", "attack_special_up", "special_up"]
+            } else if is_down {
+                &["attack_special_down_intro", "attack_special_down", "special_down"]
+            } else if is_side {
+                &["attack_special_forward_montage", "attack_special_forward_intro", "special_forward"]
+            } else {
+                &["attack_special_forward_intro", "air_neutral_special", "special_neutral", "special"]
+            };
+            if let Some(m) = find_exact(prefs) {
+                return Some(m);
+            }
+        } else if is_attack && !sl.is_air {
             if is_side || sl.combo_step >= 2 {
                 let target = match sl.combo_step {
                     1 => find_exact(&["attack_combo1", "attack_combo_01", "attack_forward", "attack_side"]),
@@ -1101,25 +1159,6 @@ fn pick_montage_for_slot<'a>(
                     return Some(m);
                 }
             } else if is_down && let Some(m) = find_exact(&["attack_air_down"]) {
-                return Some(m);
-            }
-        } else if is_special {
-            let air_pfx = if sl.is_air { "air_" } else { "" };
-            let dir_tok = if is_up {
-                "up"
-            } else if is_down {
-                "down"
-            } else if is_side {
-                "side"
-            } else {
-                "neutral"
-            };
-            let alt_dir = if is_side { "forward" } else { dir_tok };
-            let p1 = format!("special_{air_pfx}{dir_tok}");
-            let p2 = format!("special_{air_pfx}{alt_dir}");
-            let p3 = format!("special_{dir_tok}");
-            let p4 = format!("special_{alt_dir}");
-            if let Some(m) = find_exact(&[p1.as_str(), p2.as_str(), p3.as_str(), p4.as_str(), "special"]) {
                 return Some(m);
             }
         } else if is_evade {
@@ -1200,17 +1239,52 @@ fn patch_char_data(
     cd.def.sub_meshes.clear();
     cd.def.sub_hidden.clear();
 
+    // Remove donor's SkeletalMeshComponents that belonged to donor submeshes so they don't collide.
+    cd.fighter.components.pawn.retain(|_, c| c.ty != "SkeletalMeshComponent");
+
+    let register_submesh = |cd: &mut CharData, sub_key: &str, sub_path: &str, start_hidden: bool| {
+        let short = asset_short(sub_path).to_owned();
+        let tag_lc = sub_key.to_ascii_lowercase();
+        cd.fighter.skin.sub_meshes.push(SubMesh {
+            key: sub_key.to_owned(),
+            mesh: short.clone(),
+            path: Some(sub_path.to_owned()),
+            tags: Vec::new(),
+        });
+        if !cd.def.sub_meshes.contains(&tag_lc) {
+            cd.def.sub_meshes.push(tag_lc.clone());
+        }
+        if start_hidden && !cd.def.sub_hidden.contains(&tag_lc) {
+            cd.def.sub_hidden.push(tag_lc);
+        }
+        // `mvs-view/src/skins.rs::filed` requires a SkeletalMeshComponent in `components.pawn` with `ComponentTags`
+        // containing the submesh tag so the part is instantiated and rendered!
+        let mut p = DataProps::new();
+        p.insert("SkeletalMesh".into(), DataValue::Str(short));
+        p.insert(
+            "ComponentTags".into(),
+            DataValue::Arr(vec![DataValue::Str(sub_key.to_owned()), DataValue::Str("PrimaryMesh".into())]),
+        );
+        cd.fighter.components.pawn.insert(
+            format!("SubMesh_{sub_key}"),
+            Component { ty: "SkeletalMeshComponent".into(), p: DataValue::Obj(p), socket: None },
+        );
+    };
+
     for (sub_key, (sub_path, _)) in &def_skin.sub_meshes {
         if is_visible_submesh(sub_key, sub_path, mesh_meta) {
-            cd.fighter.skin.sub_meshes.push(SubMesh {
-                key: sub_key.clone(),
-                mesh: asset_short(sub_path).to_owned(),
-                path: Some(sub_path.clone()),
-                tags: Vec::new(),
-            });
-            cd.def.sub_meshes.push(sub_key.clone());
+            register_submesh(cd, sub_key, sub_path, false);
         }
     }
+
+    // Register Demon/Bat transformation mesh (e.g. `C031_B_SkelMesh`) as a hidden submesh toggled during Specials!
+    let demon_mesh = find_demon_form_mesh(mesh_meta);
+    let has_demon_form = if let Some(ref demon_path) = demon_mesh {
+        register_submesh(cd, "DemonForm", demon_path, true);
+        true
+    } else {
+        false
+    };
 
     // Register all converted meshes in paths.meshes so mvs-view resolves them cleanly.
     cd.fighter.paths.meshes.clear();
@@ -1224,7 +1298,7 @@ fn patch_char_data(
     // Remap every animation clip in paths.clips to the Relaunch character's best-matching converted MVA3 sequence
     // so her skeleton never samples the donor's animations.
     if !anim_metas.is_empty() {
-        let fallback_idle = pick_best_anim(anim_metas, "idle");
+        let fallback_idle = pick_best_anim(anim_metas, "standing_idle");
         for (clip_name, clip_path) in cd.fighter.paths.clips.iter_mut() {
             let best = pick_best_anim(anim_metas, clip_name);
             *clip_path = best.map_or_else(
@@ -1235,7 +1309,46 @@ fn patch_char_data(
         for a in anim_metas {
             cd.fighter.paths.clips.insert(a.asset_name.clone(), a.object_path.clone());
         }
+
+        // Explicitly bind `cd.def.anim` locomotion clips so she stands upright at idle (never crouching!) and runs/jumps cleanly.
+        let pick_name = |q: &str| pick_best_anim(anim_metas, q).map(|a| a.asset_name.clone());
+        let set_if = |slot: &mut Option<String>, q: &str| {
+            if slot.is_some()
+                && let Some(n) = pick_name(q)
+            {
+                *slot = Some(n);
+            }
+        };
+        set_if(&mut cd.def.anim.idle, "standing_idle");
+        set_if(&mut cd.def.anim.idle_land, "land");
+        set_if(&mut cd.def.anim.crouch, "crouch_idle");
+        set_if(&mut cd.def.anim.crouch_in, "crouch_enter");
+        set_if(&mut cd.def.anim.crouch_out, "crouch_exit");
+        set_if(&mut cd.def.anim.crouch_land, "crouch_idle");
+        set_if(&mut cd.def.anim.run, "run_loop");
+        set_if(&mut cd.def.anim.run_stop, "run_stop");
+        set_if(&mut cd.def.anim.run_land, "land");
+        set_if(&mut cd.def.anim.jump1, "jump");
+        set_if(&mut cd.def.anim.jump2, "jump");
+        set_if(&mut cd.def.anim.fall, "fall");
+        set_if(&mut cd.def.anim.fast_fall, "fall");
+        set_if(&mut cd.def.anim.wall_enter, "wall");
+        set_if(&mut cd.def.anim.wall_idle, "wall");
+        set_if(&mut cd.def.anim.hr_front, "hit");
+        set_if(&mut cd.def.anim.hr_back, "hit");
+        set_if(&mut cd.def.anim.fly_back, "tumble");
+        set_if(&mut cd.def.anim.fly_forward, "tumble");
     }
+
+    // Grab a clean donor `AnimNotify_Hitframe_C` template so specials that replaced non-damaging donor moves
+    // (like Shaggy's RageBuilder / Sandwich equip) still have active hitboxes that deal damage and knockback!
+    let hitframe_template: Option<Notify> = cd
+        .fighter
+        .montages
+        .values()
+        .flat_map(|m| m.notifies.iter())
+        .find(|n| n.cls == "AnimNotify_Hitframe_C")
+        .cloned();
 
     // Discover exact (Ground/Air, Button, Direction, ComboStep) for every donor montage from branch_groups,
     // re-bind to Marceline's real UE5 AnimMontage, strip Shaggy-specific notifies, and alias cd.boxes.anims
@@ -1299,17 +1412,71 @@ fn patch_char_data(
                 }
             }
 
+            let is_special_slot = slot_info.is_some_and(|sl| sl.button.to_ascii_lowercase().contains("special"));
+            let is_attack_slot =
+                slot_info.is_some_and(|sl| sl.button.to_ascii_lowercase().contains("attack") || is_special_slot);
+
+            // Guarantee every attack/special has an active hitframe (e.g. replaces Shaggy's non-damaging RageBuilder/RockEquip).
+            if is_attack_slot
+                && !mtg.notifies.iter().any(|n| n.cls.to_ascii_lowercase().contains("hitframe"))
+                && let Some(mut hf) = hitframe_template.clone()
+            {
+                hf.t = (new_len * 0.22).min((new_len - 0.05).max(0.0));
+                hf.dur = (new_len * 0.35).clamp(0.08, (new_len - hf.t).max(0.05));
+                mtg.notifies.push(hf);
+            }
+
+            // Transform into Demon/Bat Form (`C031_B_SkelMesh`) during her Demon Form Specials (Down/Up/Air-Forward Specials)!
+            let src_low = src.asset_name.to_ascii_lowercase();
+            let wants_demon = has_demon_form
+                && is_special_slot
+                && (src_low.contains("special_down")
+                    || src_low.contains("special_up")
+                    || src_low.contains("air_special_forward")
+                    || src_low.contains("air_neutral_special"));
+            if wants_demon {
+                let t0 = (new_len * 0.08).min((new_len - 0.1).max(0.0));
+                let dur = (new_len * 0.80).clamp(0.15, (new_len - t0).max(0.05));
+                mtg.notifies.push(Notify {
+                    cls: "AnimNotify_AddInvisibility_C".into(),
+                    inst: None,
+                    t: t0,
+                    dur,
+                    state: true,
+                    tick: NotifyTick::Queued,
+                    track: 9,
+                    p: DataProps::new(),
+                    seq: None,
+                    slot: None,
+                });
+                let mut vis_p = DataProps::new();
+                vis_p.insert("SubMesh".into(), DataValue::Str("demonform".into()));
+                mtg.notifies.push(Notify {
+                    cls: "AnimNotify_SetSubmeshAlwaysVisible_C".into(),
+                    inst: None,
+                    t: t0,
+                    dur,
+                    state: true,
+                    tick: NotifyTick::Queued,
+                    track: 9,
+                    p: vis_p,
+                    seq: None,
+                    slot: None,
+                });
+            }
+
             if let Some(sl) = slot_info {
                 let hits = mtg.notifies.iter().filter(|n| n.cls.to_ascii_lowercase().contains("hitframe")).count();
                 binding_log.push(format!(
-                    "[{}/{}/{}/#{}] {} -> {} (len={:.2}s, hitframes={hits})",
+                    "[{}/{}/{}/#{}] {} -> {} (len={:.2}s, hitframes={hits}{})",
                     if sl.is_air { "Air" } else { "Gnd" },
                     sl.button,
                     sl.direction,
                     sl.combo_step,
                     mname,
                     src.asset_name,
-                    new_len
+                    new_len,
+                    if wants_demon { ", DEMON" } else { "" }
                 ));
             }
         }
@@ -1418,6 +1585,15 @@ fn build_fighter_entry(
                 });
                 per_mesh.insert(sub_key.clone(), make_skin_mesh(sub_path, sub_mats));
             }
+        }
+        if let Some(demon_path) = find_demon_form_mesh(mesh_meta) {
+            look_subs.push(SubMesh {
+                key: "DemonForm".into(),
+                mesh: asset_short(&demon_path).to_owned(),
+                path: Some(demon_path.clone()),
+                tags: Vec::new(),
+            });
+            per_mesh.insert("DemonForm".into(), make_skin_mesh(&demon_path, &[]));
         }
 
         looks.insert(
@@ -1843,7 +2019,7 @@ fn summarize_branch_group(object_path: &str, props: &IndexMap<String, UeValue>) 
 fn pick_best_montage<'a>(montages: &'a [DecodedMontage], query: &str) -> Option<&'a DecodedMontage> {
     let q = query.to_ascii_lowercase();
     let want_air = q.contains("air");
-    let want_ground = q.contains("ground") || (!want_air && (q.contains("jab") || q.contains("dash")));
+    let want_ground = q.contains("ground") || (!want_air && q.contains("jab"));
     let want_special = q.contains("special")
         || q.contains("sandwich")
         || q.contains("rage")
@@ -1858,11 +2034,14 @@ fn pick_best_montage<'a>(montages: &'a [DecodedMontage], query: &str) -> Option<
     let want_victory = q.contains("victory") || q.contains("win");
     let want_defeat = q.contains("defeat") || q.contains("lose");
     let want_intro = q.contains("intro");
-    let want_dash = q.contains("dash");
 
     let mut best: Option<(i32, &'a DecodedMontage)> = None;
     for m in montages {
         let n = m.asset_name.to_ascii_lowercase();
+        // Open Beta MVS Classic has no Dash Attack; never map Attack_Dash onto any move or dodge.
+        if is_banned_dash_attack(&n) {
+            continue;
+        }
         if n.contains("bat") && !want_special {
             continue;
         }
@@ -1881,9 +2060,6 @@ fn pick_best_montage<'a>(montages: &'a [DecodedMontage], query: &str) -> Option<
         }
         if want_intro && n.contains("intro") {
             score += 40;
-        }
-        if want_dash && n.contains("dash") {
-            score += 30;
         }
 
         let is_air = n.contains("air");
@@ -1940,32 +2116,70 @@ fn pick_best_montage<'a>(montages: &'a [DecodedMontage], query: &str) -> Option<
     best.map(|(_, m)| m)
 }
 
+fn is_standing_idle_anim(name_low: &str) -> bool {
+    name_low.contains("idle")
+        && !name_low.contains("crouch")
+        && !name_low.contains("wall")
+        && !name_low.contains("air")
+        && !name_low.contains("bat")
+        && !name_low.contains("emote")
+        && !name_low.contains("taunt")
+        && !name_low.contains("victory")
+        && !name_low.contains("defeat")
+        && !name_low.contains("select")
+        && !name_low.contains("attack")
+        && !name_low.contains("special")
+        && !name_low.contains("evade")
+        && !name_low.contains("dodge")
+        && !name_low.contains("hit")
+        && !name_low.contains("hurt")
+}
+
 fn pick_best_anim<'a>(anims: &'a [ConvertedAnimMeta], query: &str) -> Option<&'a ConvertedAnimMeta> {
     let q = query.to_ascii_lowercase();
+    let standing_idle = anims.iter().find(|a| is_standing_idle_anim(&a.asset_name.to_ascii_lowercase()));
+
+    if (q == "standing_idle"
+        || (q.contains("idle") && !q.contains("crouch") && !q.contains("wall") && !q.contains("select")))
+        && let Some(a) = standing_idle
+    {
+        return Some(a);
+    }
+
     let tokens: &[&str] = if q.contains("characterselect") || q.contains("select") {
         &["characterselect", "idle"]
     } else if q.contains("victory") {
-        &["victory", "emote", "idle"]
+        &["victory", "emote"]
     } else if q.contains("defeat") {
-        &["defeat", "emote", "idle"]
+        &["defeat", "emote"]
     } else if q.contains("intro") {
-        &["intro", "emote", "idle"]
+        &["intro", "emote"]
     } else if q.contains("taunt") {
-        &["taunt", "emote", "idle"]
+        &["taunt", "emote"]
+    } else if q.contains("crouch") && (q.contains("enter") || q.contains("in")) {
+        &["crouch_enter", "crouch_in", "crouch"]
+    } else if q.contains("crouch") && (q.contains("exit") || q.contains("out")) {
+        &["crouch_exit", "crouch_out", "crouch"]
+    } else if q.contains("crouch") {
+        &["crouch_idle", "crouch_loop", "crouch"]
+    } else if q.contains("run") && q.contains("stop") {
+        &["run_stop", "run_end", "run"]
     } else if q.contains("run") || q.contains("sprint") {
-        &["run", "walk", "dash"]
+        &["run_loop", "run", "walk"]
     } else if q.contains("walk") {
         &["walk", "run"]
+    } else if q.contains("wall") {
+        &["wall_idle", "wall_slide", "wall"]
     } else if q.contains("jump") {
         &["jump", "air"]
     } else if q.contains("fall") {
         &["fall", "air"]
     } else if q.contains("land") {
-        &["land", "idle"]
-    } else if q.contains("crouch") {
-        &["crouch", "idle"]
+        &["land"]
     } else if q.contains("dodge") || q.contains("evade") {
-        &["dodge", "dash", "roll"]
+        &["evade_ground", "evade_air", "evade", "dodge"]
+    } else if q.contains("tumble") {
+        &["tumble", "fly", "hit", "hurt"]
     } else if q.contains("hit") || q.contains("hurt") || q.contains("knock") {
         &["hit", "hurt", "tumble", "fall"]
     } else if q.contains("air") && q.contains("down") {
@@ -1977,19 +2191,22 @@ fn pick_best_anim<'a>(anims: &'a [ConvertedAnimMeta], query: &str) -> Option<&'a
     } else if q.contains("air") {
         &["attack_air", "air"]
     } else if q.contains("special") {
-        &["special", "attack"]
+        &["special"]
     } else if q.contains("attack") || q.contains("jab") || q.contains("combo") || q.contains("tilt") {
-        &["attack_ground", "attack", "jab"]
+        &["attack_combo", "attack_neutral", "attack_ground", "attack"]
     } else {
-        &["idle_loop", "idle"]
+        &[]
     };
 
     for tok in tokens {
-        if let Some(a) = anims.iter().find(|a| a.asset_name.to_ascii_lowercase().contains(tok)) {
+        if let Some(a) = anims.iter().find(|a| {
+            let low = a.asset_name.to_ascii_lowercase();
+            !is_banned_dash_attack(&low) && !low.contains("bat") && low.contains(tok)
+        }) {
             return Some(a);
         }
     }
-    anims.iter().find(|a| a.asset_name.to_ascii_lowercase().contains("idle")).or_else(|| anims.first())
+    standing_idle.or_else(|| anims.first())
 }
 
 fn derive_roster_key(display_name: &str, fallback_filter: &str) -> String {
