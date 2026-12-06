@@ -378,23 +378,43 @@ pub fn install_relaunch_character(
                     }
                 }
                 "PfgFixedAnimDataAsset" => {
-                    if fad_probes.len() < 6 {
-                        let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
-                        let name = asset_short(&obj_path);
+                    let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
+                    let name = asset_short(&obj_path);
+                    let low_name = name.to_ascii_lowercase();
+                    let interesting = low_name.contains("combo1")
+                        || low_name.contains("attack_up")
+                        || low_name.contains("air_forward")
+                        || low_name.contains("special_down")
+                        || low_name.contains("special_forward_montage")
+                        || low_name.contains("special_up");
+                    if fad_probes.len() < 8 && (interesting || fad_probes.len() < 2) {
+                        let inner_classes: Vec<String> = hdr
+                            .resolved_exports(mount.global_script.as_ref())
+                            .into_iter()
+                            .filter(|e| !e.is_top_level)
+                            .map(|e| {
+                                let cls = e.class_path.rsplit(['.', ':']).next().unwrap_or(&e.class_path);
+                                let low_cls = cls.to_ascii_lowercase();
+                                if (low_cls.contains("hit")
+                                    || low_cls.contains("spawn")
+                                    || low_cls.contains("move")
+                                    || low_cls.contains("branch"))
+                                    && let Ok((ip, _)) = catch_res(|| read_export_object_partial(&raw, e.index, &cx))
+                                {
+                                    let ks: Vec<&str> = ip.keys().map(String::as_str).take(8).collect();
+                                    return format!("{cls}{ks:?}");
+                                }
+                                cls.to_owned()
+                            })
+                            .collect();
                         match catch_res(|| read_export_object_partial(&raw, exp.index, &cx)) {
-                            Ok((props, trailing_err)) => {
-                                let keys: Vec<&str> = props.keys().map(String::as_str).collect();
+                            Ok((props, _)) => {
                                 let n_count =
                                     props.get("NotifyData").and_then(UeValue::as_array).map_or(0, |a| a.len());
-                                let first_n = props
-                                    .get("NotifyData")
-                                    .and_then(UeValue::as_array)
-                                    .and_then(|a| a.first())
-                                    .and_then(UeValue::as_struct)
-                                    .map(|m| m.keys().map(String::as_str).collect::<Vec<_>>())
-                                    .unwrap_or_default();
                                 fad_probes.push(format!(
-                                    "{name}: props={keys:?}, NotifyData={n_count} (first_keys={first_n:?}), tail_err={trailing_err:?}"
+                                    "{name}: NotifyData={n_count}, inner({}): {}",
+                                    inner_classes.len(),
+                                    inner_classes.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
                                 ));
                             }
                             Err(e) => {
@@ -653,6 +673,15 @@ pub fn install_relaunch_character(
     for bg in branch_groups.iter().take(12) {
         let _ = writeln!(log, "  BG {}: {}", bg.asset_name, bg.summary);
     }
+    let loco_anims: Vec<&str> = anim_metas
+        .iter()
+        .map(|a| a.asset_name.as_str())
+        .filter(|n| {
+            let l = n.to_ascii_lowercase();
+            !l.contains("attack") && !l.contains("special") && !l.contains("emote") && !l.contains("taunt")
+        })
+        .collect();
+    let _ = writeln!(log, "\n--- LOCOMOTION ANIMS ({}) ---\n  {:?}", loco_anims.len(), loco_anims);
     let specials: Vec<&DecodedMontage> =
         decoded_montages.iter().filter(|m| m.asset_name.to_ascii_lowercase().contains("special")).collect();
     let _ = writeln!(log, "\n--- SPECIAL MONTAGES ({}) ---", specials.len());
@@ -1258,26 +1287,36 @@ fn patch_char_data(
             cd.def.sub_hidden.push(tag_lc);
         }
         // `mvs-view/src/skins.rs::filed` requires a SkeletalMeshComponent in `components.pawn` with `ComponentTags`
-        // containing the submesh tag so the part is instantiated and rendered!
+        // containing the submesh tag. Only add `"PrimaryMesh"` when it should be visible at spawn!
+        let mut tags = vec![DataValue::Str(sub_key.to_owned())];
+        if !start_hidden {
+            tags.push(DataValue::Str("PrimaryMesh".into()));
+        }
         let mut p = DataProps::new();
         p.insert("SkeletalMesh".into(), DataValue::Str(short));
-        p.insert(
-            "ComponentTags".into(),
-            DataValue::Arr(vec![DataValue::Str(sub_key.to_owned()), DataValue::Str("PrimaryMesh".into())]),
-        );
+        p.insert("ComponentTags".into(), DataValue::Arr(tags));
         cd.fighter.components.pawn.insert(
             format!("SubMesh_{sub_key}"),
             Component { ty: "SkeletalMeshComponent".into(), p: DataValue::Obj(p), socket: None },
         );
     };
 
+    let mut guitar_sub_tag: Option<String> = None;
     for (sub_key, (sub_path, _)) in &def_skin.sub_meshes {
         if is_visible_submesh(sub_key, sub_path, mesh_meta) {
-            register_submesh(cd, sub_key, sub_path, false);
+            let is_guitar =
+                sub_key.to_ascii_lowercase().contains("guitar") || sub_path.to_ascii_lowercase().contains("bass");
+            if is_guitar {
+                guitar_sub_tag = Some(sub_key.to_ascii_lowercase());
+            }
+            // Start Guitar/Axe Bass hidden at idle (its rest-pose bone is at origin under her feet in UE5;
+            // it's shown via notifies during guitar attacks, specials, and taunts).
+            register_submesh(cd, sub_key, sub_path, is_guitar);
         }
     }
 
-    // Register Demon/Bat transformation mesh (e.g. `C031_B_SkelMesh`) as a hidden submesh toggled during Specials!
+    // Register Demon/Bat transformation mesh (e.g. `C031_B_SkelMesh`) as a hidden submesh (NO PrimaryMesh!)
+    // toggled during her Demon Form Specials.
     let demon_mesh = find_demon_form_mesh(mesh_meta);
     let has_demon_form = if let Some(ref demon_path) = demon_mesh {
         register_submesh(cd, "DemonForm", demon_path, true);
@@ -1460,6 +1499,23 @@ fn patch_char_data(
                     tick: NotifyTick::Queued,
                     track: 9,
                     p: vis_p,
+                    seq: None,
+                    slot: None,
+                });
+            } else if let Some(ref g_tag) = guitar_sub_tag
+                && (is_attack_slot || src_low.contains("guitar") || src_low.contains("musical"))
+            {
+                let mut gp = DataProps::new();
+                gp.insert("SubMesh".into(), DataValue::Str(g_tag.clone()));
+                mtg.notifies.push(Notify {
+                    cls: "AnimNotify_SetSubmeshAlwaysVisible_C".into(),
+                    inst: None,
+                    t: 0.0,
+                    dur: (new_len - 0.02).max(0.1),
+                    state: true,
+                    tick: NotifyTick::Queued,
+                    track: 8,
+                    p: gp,
                     seq: None,
                     slot: None,
                 });
@@ -2163,17 +2219,17 @@ fn pick_best_anim<'a>(anims: &'a [ConvertedAnimMeta], query: &str) -> Option<&'a
     } else if q.contains("crouch") {
         &["crouch_idle", "crouch_loop", "crouch"]
     } else if q.contains("run") && q.contains("stop") {
-        &["run_stop", "run_end", "run"]
+        &["run_stop", "run_end", "float_stop", "run", "float"]
     } else if q.contains("run") || q.contains("sprint") {
-        &["run_loop", "run", "walk"]
+        &["run_loop", "run_f", "run", "float_f", "float_loop", "float", "hover", "move", "walk"]
     } else if q.contains("walk") {
-        &["walk", "run"]
+        &["walk", "float_f", "float", "run"]
     } else if q.contains("wall") {
         &["wall_idle", "wall_slide", "wall"]
     } else if q.contains("jump") {
-        &["jump", "air"]
+        &["jump", "air_up"]
     } else if q.contains("fall") {
-        &["fall", "air"]
+        &["fall", "float"]
     } else if q.contains("land") {
         &["land"]
     } else if q.contains("dodge") || q.contains("evade") {
@@ -2198,15 +2254,29 @@ fn pick_best_anim<'a>(anims: &'a [ConvertedAnimMeta], query: &str) -> Option<&'a
         &[]
     };
 
+    let want_combat = q.contains("attack") || q.contains("special") || q.contains("jab") || q.contains("combo");
     for tok in tokens {
         if let Some(a) = anims.iter().find(|a| {
             let low = a.asset_name.to_ascii_lowercase();
-            !is_banned_dash_attack(&low) && !low.contains("bat") && low.contains(tok)
+            if is_banned_dash_attack(&low) || low.contains("bat") {
+                return false;
+            }
+            if !want_combat && (low.contains("attack") || low.contains("special")) {
+                return false;
+            }
+            low.contains(tok)
         }) {
             return Some(a);
         }
     }
-    standing_idle.or_else(|| anims.first())
+    standing_idle
+        .or_else(|| {
+            anims.iter().find(|a| {
+                let l = a.asset_name.to_ascii_lowercase();
+                !l.contains("attack") && !l.contains("special") && !l.contains("bat") && !l.contains("crouch")
+            })
+        })
+        .or_else(|| anims.first())
 }
 
 fn derive_roster_key(display_name: &str, fallback_filter: &str) -> String {
