@@ -1139,7 +1139,7 @@ fn build_ui_entries(
                         "srgb": true,
                         "ax": "TA_Clamp",
                         "ay": "TA_Clamp",
-                        "filter": "TF_Bilinear",
+                        "filter": "bilinear",
                         "w": w,
                         "h": h,
                         "mips": 1,
@@ -1251,7 +1251,7 @@ fn build_ui_entries(
                     "key": char_key,
                     "fighter": char_key,
                     "taunts": [],
-                    "default_taunt": "",
+                    "default_taunt": { "slug": "", "path": "" },
                 }),
             );
         }
