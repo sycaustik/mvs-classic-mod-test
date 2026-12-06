@@ -74,6 +74,21 @@ fn find_ue_texture<'a>(mi: &'a UeMaterialInstance, donor_slot: &str) -> Option<&
             }
         }
     }
+    // 3. BaseColor fallback for face/eye/decal flipbook materials whose texture parameter has a custom name
+    // (e.g. `Eyes`, `Face`, `Mouth`, `Atlas`, `Sprite`, or a single texture override).
+    if TEXTURE_ALIASES[0].iter().any(|&a| want.contains(a)) {
+        for (k, v) in &mi.textures {
+            let nk = normalize_param(k);
+            if ["eye", "face", "mouth", "atlas", "flipbook", "sprite", "tex"].iter().any(|&a| nk.contains(a))
+                && !nk.contains("normal")
+                && !nk.contains("orm")
+                && !nk.contains("mask")
+                && !nk.contains("rough")
+            {
+                return Some(v.as_str());
+            }
+        }
+    }
     None
 }
 

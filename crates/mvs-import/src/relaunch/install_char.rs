@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::{IndexMap, IndexSet};
-use mvs_data::fighter::{
-    Component, LookMeshes, Notify, NotifyTick, Section, Segment, SkinLook, SkinLookAudio, Slot, SubMesh,
-};
+use mvs_data::fighter::{Component, LookMeshes, Notify, Section, Segment, SkinLook, SkinLookAudio, Slot, SubMesh};
 use mvs_data::value::{Props as DataProps, Value as DataValue};
 use mvs_data::{CharData, CustomCharMeta};
 use mvs_iostore::assets::anim::read_anim_sequence;
@@ -197,12 +195,7 @@ struct DecodedMontage {
     rate_scale: f64,
     segments: Vec<Segment>,
     sections: Vec<Section>,
-}
-
-#[derive(Clone, Debug)]
-struct DecodedBranchGroup {
-    asset_name: String,
-    summary: String,
+    hitbox_windows: Vec<(f64, f64)>,
 }
 
 /// Converts a Relaunch character matching `char_filter` from `relaunch_dir` and installs it into `<store_dir>/chars/`.
@@ -270,7 +263,6 @@ pub fn install_relaunch_character(
     let mut animations: IndexMap<String, Vec<u8>> = IndexMap::new();
     let mut anim_metas: Vec<ConvertedAnimMeta> = Vec::new();
     let mut decoded_montages: Vec<DecodedMontage> = Vec::new();
-    let mut branch_groups: Vec<DecodedBranchGroup> = Vec::new();
     let mut fad_probes: Vec<String> = Vec::new();
     let mut raw_materials: Vec<UeMaterialInstance> = Vec::new();
     let mut char_meta: Option<DecodedCharMeta> = None;
@@ -368,57 +360,69 @@ pub fn install_relaunch_character(
                         let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
                         let name = asset_short(&obj_path);
                         let low = name.to_ascii_lowercase();
-                        if fad_probes.len() < 10
-                            && (low.contains("combo1")
-                                || low.contains("attack_up")
-                                || low.contains("attack_neutral")
-                                || low.contains("special_down_intro")
-                                || low.contains("special_forward_montage")
-                                || low.contains("special_up_intro"))
+                        if low == "c031_attack_combo1_montage"
+                            || low == "c031_attack_air_forwardv2_montage1"
+                            || low == "c031_attack_special_forward_montage"
                         {
-                            let inner: Vec<String> = hdr
-                                .resolved_exports(mount.global_script.as_ref())
-                                .into_iter()
-                                .filter(|e| !e.is_top_level)
-                                .filter_map(|e| {
-                                    let cls = e.class_path.rsplit(['.', ':']).next().unwrap_or(&e.class_path);
-                                    let lc = cls.to_ascii_lowercase();
-                                    if lc.starts_with("ak_") || lc.contains("condition") || lc == "mvsactiongroup" {
-                                        return None;
-                                    }
-                                    if (lc.contains("hit")
-                                        || lc.contains("spawn")
-                                        || lc.contains("move")
-                                        || lc.contains("vis")
-                                        || lc.contains("mesh")
-                                        || lc.contains("proj")
-                                        || lc.contains("stake")
-                                        || lc.contains("charge")
-                                        || lc.contains("attack"))
-                                        && let Ok((ip, _)) =
-                                            catch_res(|| read_export_object_partial(&raw, e.index, &cx))
-                                    {
-                                        let ks: Vec<&str> = ip.keys().map(String::as_str).take(8).collect();
-                                        return Some(format!("{cls}{ks:?}"));
-                                    }
-                                    Some(cls.to_owned())
-                                })
-                                .collect();
-                            fad_probes.push(format!(
-                                "MTG {name}: combat_inner({}): {}",
-                                inner.len(),
-                                inner.iter().take(18).cloned().collect::<Vec<_>>().join(", ")
-                            ));
+                            if let Some(notifies) = obj.props.get("Notifies").and_then(UeValue::as_array) {
+                                let sample: Vec<String> = notifies
+                                    .iter()
+                                    .filter_map(UeValue::as_struct)
+                                    .filter(|n| {
+                                        let cls = n
+                                            .get("NotifyStateClass")
+                                            .or_else(|| n.get("Notify"))
+                                            .and_then(UeValue::as_object_path)
+                                            .unwrap_or_default();
+                                        let cl = cls.to_ascii_lowercase();
+                                        cl.contains("hitbox") || cl.contains("spawn") || cl.contains("movecommand")
+                                    })
+                                    .take(4)
+                                    .map(|n| {
+                                        let ks: Vec<String> = n
+                                            .iter()
+                                            .filter(|(k, _)| {
+                                                matches!(
+                                                    k.as_str(),
+                                                    "TriggerTimeOffset"
+                                                        | "SegmentBeginTime"
+                                                        | "LinkValue"
+                                                        | "Time"
+                                                        | "Duration"
+                                                        | "NotifyName"
+                                                        | "NotifyStateClass"
+                                                        | "Notify"
+                                                )
+                                            })
+                                            .map(|(k, v)| format!("{k}={v:?}"))
+                                            .collect();
+                                        format!("{{{}}}", ks.join(", "))
+                                    })
+                                    .collect();
+                                fad_probes.push(format!(
+                                    "MTG {name} Notifies({}): {}",
+                                    notifies.len(),
+                                    sample.join(" | ")
+                                ));
+                            }
+                            for e in hdr.resolved_exports(mount.global_script.as_ref()) {
+                                if e.is_top_level {
+                                    continue;
+                                }
+                                let cls = e.class_path.rsplit(['.', ':']).next().unwrap_or(&e.class_path);
+                                if matches!(cls, "MvsHitboxSetAnimNotifyState" | "MvsSpawnNotifyState")
+                                    && let Ok((ip, _)) = catch_res(|| read_export_object_partial(&raw, e.index, &cx))
+                                {
+                                    let dump = format!("{ip:?}");
+                                    let trunc: String = dump.chars().take(600).collect();
+                                    fad_probes.push(format!("MTG {name}::{cls}: {trunc}"));
+                                    break;
+                                }
+                            }
                         }
                         if let Some(m) = parse_ue_montage(&obj_path, &obj.props) {
                             decoded_montages.push(m);
                         }
-                    }
-                }
-                "PfgBranchGroup" => {
-                    if let Ok(obj) = catch_res(|| read_export_object(&raw, exp.index, &cx)) {
-                        let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
-                        branch_groups.push(summarize_branch_group(&obj_path, &obj.props));
                     }
                 }
                 "PfgFixedAnimDataAsset" => {
@@ -706,51 +710,75 @@ pub fn install_relaunch_character(
     }
     let _ = writeln!(
         log,
-        "\n--- MOVE BINDINGS ({} bound, montages={}, branch_groups={}) ---",
-        move_bindings.len(),
-        decoded_montages.len(),
-        branch_groups.len()
+        "\n--- LOCO & NAV STATE ---\n  anim: idle={:?} run={:?} run_stop={:?} jump1={:?} fall={:?}\n  nav:  dash={:?} dash_turn={:?} qdt={:?}\n  subs: {:?}",
+        char_data.def.anim.idle,
+        char_data.def.anim.run,
+        char_data.def.anim.run_stop,
+        char_data.def.anim.jump1,
+        char_data.def.anim.fall,
+        char_data.def.nav.dash,
+        char_data.def.nav.dash_turn,
+        char_data.fighter.pawn.get("QuickDashTurnAnim").and_then(|v| v.as_str()),
+        char_data.fighter.skin.sub_meshes.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
     );
-    for b in move_bindings.iter().take(30) {
-        let _ = writeln!(log, "  {b}");
-    }
-    for bg in branch_groups.iter().take(12) {
-        let _ = writeln!(log, "  BG {}: {}", bg.asset_name, bg.summary);
-    }
-    let loco_anims: Vec<&str> = anim_metas
-        .iter()
-        .map(|a| a.asset_name.as_str())
-        .filter(|n| {
-            let l = n.to_ascii_lowercase();
-            !l.contains("attack") && !l.contains("special") && !l.contains("emote") && !l.contains("taunt")
-        })
-        .collect();
-    let _ = writeln!(log, "\n--- LOCOMOTION ANIMS ({}) ---\n  {:?}", loco_anims.len(), loco_anims);
-    let specials: Vec<&DecodedMontage> =
-        decoded_montages.iter().filter(|m| m.asset_name.to_ascii_lowercase().contains("special")).collect();
-    let _ = writeln!(log, "\n--- SPECIAL MONTAGES ({}) ---", specials.len());
-    for m in specials.iter().take(30) {
-        let segs: Vec<&str> = m.segments.iter().map(|s| s.anim.as_str()).collect();
-        let _ = writeln!(log, "  MTG {} (len={:.3}s): {:?}", m.asset_name, m.length, segs);
-    }
-    if let Some(usmap) = mount.usmap.as_ref() {
-        let _ = writeln!(log, "\n--- FAD USMAP SCHEMAS ---");
-        for sname in [
-            "PfgFixedAnimDataAsset",
-            "PfgSlotSet",
-            "PFGBoneLocations",
-            "PfgFixedSocketTransform",
-            "PfgFixedTransform",
-            "PfgFixedTransform2D",
-        ] {
-            if let Some(st) = usmap.structs.get(sname) {
-                let props: Vec<String> = st.properties.iter().map(|p| format!("{}:{:?}", p.name, p.ty)).collect();
-                let _ = writeln!(log, "  {sname} (super={:?}): {}", st.super_struct, props.join(", "));
-            }
+    if let Some(body_m) = mesh_meta.get(&default_body_mesh) {
+        let _ = writeln!(log, "\n--- BODY MESH MATERIALS ({}) ---", body_m.materials.len());
+        let body_ov = default_skin
+            .sub_meshes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("body"))
+            .map(|(_, (_, mats))| mats.as_slice())
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&default_skin.materials);
+        for (si, slot) in body_m.materials.iter().enumerate() {
+            let mat_path = body_ov.get(si).cloned().or_else(|| slot.material.clone()).unwrap_or_default();
+            let mi_info = raw_materials.iter().find(|m| m.path == mat_path).map(|mi| {
+                format!(
+                    "parent={:?} blend={:?} tex={:?} scalars={:?}",
+                    mi.parent.as_deref().map(asset_short),
+                    mi.overrides.blend_mode,
+                    mi.textures.iter().map(|(k, v)| format!("{k}={}", asset_short(v))).collect::<Vec<_>>(),
+                    mi.scalars.iter().take(6).collect::<Vec<_>>(),
+                )
+            });
+            let _ = writeln!(
+                log,
+                "  slot[{si}] name={:?} mat={} {}",
+                slot.slot_name,
+                asset_short(&mat_path),
+                mi_info.as_deref().unwrap_or("(no MI)")
+            );
         }
     }
+    let sub_keys: Vec<String> = default_skin
+        .sub_meshes
+        .iter()
+        .map(|(k, (p, _))| {
+            let bones = mesh_meta
+                .get(p)
+                .map(|m| m.ref_skeleton.bones.iter().take(8).cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            format!(
+                "{k}={} bones({}):{bones:?}",
+                asset_short(p),
+                mesh_meta.get(p).map_or(0, |m| m.ref_skeleton.bones.len())
+            )
+        })
+        .collect();
+    let _ = writeln!(log, "\n--- SKIN SUBMESHES ({}) ---\n  {}", sub_keys.len(), sub_keys.join("\n  "));
+
+    let _ = writeln!(
+        log,
+        "\n--- MOVE & NAV BINDINGS ({} bound, montages={}) ---",
+        move_bindings.len(),
+        decoded_montages.len(),
+    );
+    for b in &move_bindings {
+        let _ = writeln!(log, "  {b}");
+    }
+    let _ = writeln!(log, "\n--- UE5 COMBAT NOTIFY PROBES ({}) ---", fad_probes.len());
     for f in &fad_probes {
-        let _ = writeln!(log, "  FAD {f}");
+        let _ = writeln!(log, "  {f}");
     }
     let _ = writeln!(log, "\nLaunch MVS Classic and pick {:?} in Lab or Local Play!", cmeta.display_name);
     Ok(log)
@@ -1015,25 +1043,19 @@ fn is_visible_submesh(key: &str, mesh_path: &str, mesh_meta: &IndexMap<String, U
     let pl = mesh_path.to_ascii_lowercase();
     if kl == "body"
         || kl.contains("bat")
+        || kl.contains("demon")
         || kl.contains("core")
         || kl.contains("transform")
+        || kl.contains("guitar")
+        || kl.contains("bass")
+        || kl.contains("axe")
+        || kl.contains("weapon")
         || pl.contains("_b_skelmesh")
+        || pl.contains("bass")
     {
         return false;
     }
     mesh_meta.get(mesh_path).is_some_and(|m| m.ref_skeleton.bones.len() > 100 && !m.lods.is_empty())
-}
-
-fn find_demon_form_mesh(mesh_meta: &IndexMap<String, UeSkeletalMesh>) -> Option<String> {
-    mesh_meta
-        .iter()
-        .find(|(path, m)| {
-            let low = path.to_ascii_lowercase();
-            (low.contains("_b_skelmesh") || low.contains("bat_skelmesh") || low.contains("demon"))
-                && m.ref_skeleton.bones.len() > 100
-                && !m.lods.is_empty()
-        })
-        .map(|(p, _)| p.clone())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1314,59 +1336,31 @@ fn patch_char_data(
     // Remove donor's SkeletalMeshComponents that belonged to donor submeshes so they don't collide.
     cd.fighter.components.pawn.retain(|_, c| c.ty != "SkeletalMeshComponent");
 
-    let register_submesh = |cd: &mut CharData, sub_key: &str, sub_path: &str, start_hidden: bool| {
-        let short = asset_short(sub_path).to_owned();
-        let tag_lc = sub_key.to_ascii_lowercase();
-        cd.fighter.skin.sub_meshes.push(SubMesh {
-            key: sub_key.to_owned(),
-            mesh: short.clone(),
-            path: Some(sub_path.to_owned()),
-            tags: Vec::new(),
-        });
-        if !cd.def.sub_meshes.contains(&tag_lc) {
-            cd.def.sub_meshes.push(tag_lc.clone());
-        }
-        if start_hidden && !cd.def.sub_hidden.contains(&tag_lc) {
-            cd.def.sub_hidden.push(tag_lc);
-        }
-        // `mvs-view/src/skins.rs::filed` requires a SkeletalMeshComponent in `components.pawn` with `ComponentTags`
-        // containing the submesh tag. Only add `"PrimaryMesh"` when it should be visible at spawn!
-        let mut tags = vec![DataValue::Str(sub_key.to_owned())];
-        if !start_hidden {
-            tags.push(DataValue::Str("PrimaryMesh".into()));
-        }
-        let mut p = DataProps::new();
-        p.insert("SkeletalMesh".into(), DataValue::Str(short));
-        p.insert("ComponentTags".into(), DataValue::Arr(tags));
-        cd.fighter.components.pawn.insert(
-            format!("SubMesh_{sub_key}"),
-            Component { ty: "SkeletalMeshComponent".into(), p: DataValue::Obj(p), socket: None },
-        );
-    };
-
-    let mut guitar_sub_tag: Option<String> = None;
+    // Register only truly body-compatible visible submeshes (skip Guitar/Bass whose unmapped weapon root
+    // lies on the floor, and skip DemonForm/Bat whose 440-bone skeleton differs from the 543-bone body).
     for (sub_key, (sub_path, _)) in &def_skin.sub_meshes {
         if is_visible_submesh(sub_key, sub_path, mesh_meta) {
-            let is_guitar =
-                sub_key.to_ascii_lowercase().contains("guitar") || sub_path.to_ascii_lowercase().contains("bass");
-            if is_guitar {
-                guitar_sub_tag = Some(sub_key.to_ascii_lowercase());
+            let short = asset_short(sub_path).to_owned();
+            let tag_lc = sub_key.to_ascii_lowercase();
+            cd.fighter.skin.sub_meshes.push(SubMesh {
+                key: sub_key.to_owned(),
+                mesh: short.clone(),
+                path: Some(sub_path.to_owned()),
+                tags: Vec::new(),
+            });
+            if !cd.def.sub_meshes.contains(&tag_lc) {
+                cd.def.sub_meshes.push(tag_lc);
             }
-            // Start Guitar/Axe Bass hidden at idle (its rest-pose bone is at origin under her feet in UE5;
-            // it's shown via notifies during guitar attacks, specials, and taunts).
-            register_submesh(cd, sub_key, sub_path, is_guitar);
+            let tags = vec![DataValue::Str(sub_key.to_owned()), DataValue::Str("PrimaryMesh".into())];
+            let mut p = DataProps::new();
+            p.insert("SkeletalMesh".into(), DataValue::Str(short));
+            p.insert("ComponentTags".into(), DataValue::Arr(tags));
+            cd.fighter.components.pawn.insert(
+                format!("SubMesh_{sub_key}"),
+                Component { ty: "SkeletalMeshComponent".into(), p: DataValue::Obj(p), socket: None },
+            );
         }
     }
-
-    // Register Demon/Bat transformation mesh (e.g. `C031_B_SkelMesh`) as a hidden submesh (NO PrimaryMesh!)
-    // toggled during her Demon Form Specials.
-    let demon_mesh = find_demon_form_mesh(mesh_meta);
-    let has_demon_form = if let Some(ref demon_path) = demon_mesh {
-        register_submesh(cd, "DemonForm", demon_path, true);
-        true
-    } else {
-        false
-    };
 
     // Register all converted meshes in paths.meshes so mvs-view resolves them cleanly.
     cd.fighter.paths.meshes.clear();
@@ -1392,9 +1386,12 @@ fn patch_char_data(
             cd.fighter.paths.clips.insert(a.asset_name.clone(), a.object_path.clone());
         }
 
-        // Clear donor alternate AnimSets (e.g. Shaggy Rage AnimSet) so only our remapped AnimSet runs.
+        // Clear donor alternate AnimSets and extra locomotion overrides so only our remapped AnimSet runs.
         cd.def.anim_sets = None;
         cd.fighter.anim_sets = None;
+        cd.def.anim.run_stop2 = None;
+        cd.def_extra.anim.edge_idle = None;
+        cd.def_extra.anim.crouch_run = None;
 
         // Explicitly bind `cd.def.anim` locomotion clips to exact Relaunch `Nav_*` and `HR_*` sequences!
         let find_anim = |needles: &[&str]| -> Option<String> {
@@ -1454,8 +1451,7 @@ fn patch_char_data(
         cd.def.anim.looping.clear();
     }
 
-    // Grab a clean donor `AnimNotify_Hitframe_C` template so specials that replaced non-damaging donor moves
-    // (like Shaggy's RageBuilder / Sandwich equip) still have active hitboxes that deal damage and knockback!
+    // Grab a clean donor `AnimNotify_Hitframe_C` template so attacks/specials always have valid hitboxes.
     let hitframe_template: Option<Notify> = cd
         .fighter
         .montages
@@ -1464,8 +1460,9 @@ fn patch_char_data(
         .find(|n| n.cls == "AnimNotify_Hitframe_C")
         .cloned();
 
-    // Bind `cd.def.nav` navigation montages (`dash`, `dash_turn`, `fwd_evade`, `spot_dodge`, `wall_jump`, `evades`)
-    // directly to Marceline's exact `C031_Nav_*` / `C031_Evade_*` clips so walking/dashing NEVER plays Down Air!
+    // Bind `cd.def.nav` navigation montages (`dash`, `dash_turn`, `QuickDashTurnAnim`, `fwd_evade`, `spot_dodge`,
+    // `wall_jump`, `evades`) directly to Marceline's exact `C031_Nav_*` / `C031_Evade_*` clips so walking/dashing
+    // NEVER plays an attack montage!
     cd.def.nav_sets.clear();
     let mut nav_montage_clips: IndexMap<String, String> = IndexMap::new();
     let pick_nav_clip = |needles: &[&str]| -> Option<String> {
@@ -1485,6 +1482,12 @@ fn patch_char_data(
         && let Some(c) = pick_nav_clip(&["_nav_run_turn", "_nav_run"])
     {
         nav_montage_clips.insert(m, c);
+    }
+    if let Some(qdt) =
+        cd.fighter.pawn.get("QuickDashTurnAnim").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned)
+        && let Some(c) = pick_nav_clip(&["_nav_run_turn", "_nav_run"])
+    {
+        nav_montage_clips.insert(qdt, c);
     }
     if let Some(m) = cd.def.nav.fwd_evade.clone()
         && let Some(c) = pick_nav_clip(&["_evade_f", "_evade_air_f"])
@@ -1539,9 +1542,50 @@ fn patch_char_data(
     if !decoded_montages.is_empty() {
         let valid_clips: IndexSet<&str> = anim_metas.iter().map(|a| a.asset_name.as_str()).collect();
         for (mname, mtg) in cd.fighter.montages.iter_mut() {
-            // 1. Handle navigation montages (`dash`, `dash_turn`, `evades`, `wall_jump`) directly with exact Nav/Evade clips!
-            if let Some(nav_clip) = nav_montage_clips.get(mname) {
+            let slot_info = move_slots.get(mname);
+            let ml = mname.to_ascii_lowercase();
+
+            // 1. Handle navigation/locomotion montages (`dash`, `dash_turn`, `QuickDashTurn`, `evades`, `wall_jump`,
+            //    `run`, `land`, `ledge`, `pickup`, `throw`, `recover`, etc.) directly with exact Nav/Evade clips!
+            let inferred_nav = nav_montage_clips.get(mname).cloned().or_else(|| {
+                if slot_info.is_some() {
+                    return None;
+                }
+                if ml.contains("turn") {
+                    pick_nav_clip(&["_nav_run_turn", "_nav_run"])
+                } else if ml.contains("dash") || ml.contains("run") || ml.contains("walk") {
+                    pick_nav_clip(&["_nav_run_start", "_nav_run"])
+                } else if ml.contains("evade") || ml.contains("dodge") {
+                    if ml.contains("air") {
+                        pick_nav_clip(&["_evade_air_n", "_evade_air_f"])
+                    } else {
+                        pick_nav_clip(&["_evade_n", "_evade_f"])
+                    }
+                } else if ml.contains("wall") && ml.contains("jump") {
+                    pick_nav_clip(&["_nav_wall_jump", "_nav_jump"])
+                } else if ml.contains("jump") {
+                    pick_nav_clip(&["_nav_jump"])
+                } else if ml.contains("land") || ml.contains("recover") || ml.contains("getup") {
+                    pick_nav_clip(&["_nav_idle_land", "_hr_hardland", "_nav_idle"])
+                } else if ml.contains("ledge")
+                    || ml.contains("crouch")
+                    || ml.contains("idle")
+                    || ml.contains("pickup")
+                    || ml.contains("throw")
+                {
+                    pick_nav_clip(&["_nav_idle"])
+                } else {
+                    None
+                }
+            });
+            if let Some(nav_clip) = inferred_nav {
                 let clip_len = anim_len_by_name.get(nav_clip.as_str()).copied().unwrap_or(0.35).max(0.1);
+                let old_len = mtg.length.max(0.05);
+                let scale = clip_len / old_len;
+                mtg.length = clip_len;
+                for sec in &mut mtg.sections {
+                    sec.t = (sec.t * scale).min((clip_len - 0.01).max(0.0));
+                }
                 let seg = Segment {
                     anim: nav_clip.clone(),
                     anim_type: "AnimSequence".into(),
@@ -1563,10 +1607,10 @@ fn patch_char_data(
                 }
                 mtg.notifies
                     .retain(|n| is_generic_combat_notify(&n.cls) && !n.cls.to_ascii_lowercase().contains("hitframe"));
+                binding_log.push(format!("[NAV] {mname} -> {nav_clip} (len={clip_len:.2}s)"));
                 continue;
             }
 
-            let slot_info = move_slots.get(mname);
             let Some(src) = pick_montage_for_slot(decoded_montages, mname, slot_info) else { continue };
             let usable_segs: Vec<Segment> =
                 src.segments.iter().filter(|s| valid_clips.contains(s.anim.as_str())).cloned().collect();
@@ -1621,100 +1665,37 @@ fn patch_char_data(
             let is_attack_slot =
                 slot_info.is_some_and(|sl| sl.button.to_ascii_lowercase().contains("attack") || is_special_slot);
 
-            // Guarantee every attack/special has an active hitframe (e.g. replaces Shaggy's non-damaging RageBuilder/RockEquip).
-            if is_attack_slot
-                && !mtg.notifies.iter().any(|n| n.cls.to_ascii_lowercase().contains("hitframe"))
-                && let Some(mut hf) = hitframe_template.clone()
-            {
-                hf.t = (new_len * 0.22).min((new_len - 0.05).max(0.0));
-                hf.dur = (new_len * 0.35).clamp(0.08, (new_len - hf.t).max(0.05));
-                mtg.notifies.push(hf);
-            }
-
-            // Transform into Demon/Bat Form (`C031_B_SkelMesh`) during her Demon Form Specials!
-            let src_low = src.asset_name.to_ascii_lowercase();
-            let wants_demon = has_demon_form
-                && is_special_slot
-                && (src_low.contains("special_down")
-                    || src_low.contains("special_up")
-                    || src_low.contains("air_special_forward")
-                    || src_low.contains("air_neutral_special"));
-            if wants_demon {
-                let t0 = (new_len * 0.08).min((new_len - 0.1).max(0.0));
-                let dur = (new_len * 0.80).clamp(0.15, (new_len - t0).max(0.05));
-                let always_dur = (dur - 0.03).max(0.05);
-                // Show DemonForm on begin and ALWAYS re-hide on end OR blend-out/cancel!
-                let mut sub_p = DataProps::new();
-                sub_p.insert("SubmeshTag".into(), DataValue::Str("demonform".into()));
-                sub_p.insert("Visible".into(), DataValue::Bool(true));
-                sub_p.insert("ReverseAtNotifyEnd".into(), DataValue::Bool(true));
-                sub_p.insert("ReverseWhenAnimBlendsOut".into(), DataValue::Bool(true));
-                sub_p.insert("key".into(), DataValue::Str(format!("demon_{mname}")));
-                mtg.notifies.push(Notify {
-                    cls: "AnimNotify_SetSubmeshVisibility_C".into(),
-                    inst: None,
-                    t: t0,
-                    dur,
-                    state: true,
-                    tick: NotifyTick::Queued,
-                    track: 9,
-                    p: sub_p,
-                    seq: None,
-                    slot: None,
-                });
-                mtg.notifies.push(Notify {
-                    cls: "AnimNotify_AddInvisibility_C".into(),
-                    inst: None,
-                    t: t0,
-                    dur: always_dur,
-                    state: true,
-                    tick: NotifyTick::Queued,
-                    track: 9,
-                    p: DataProps::new(),
-                    seq: None,
-                    slot: None,
-                });
-                let mut vis_p = DataProps::new();
-                vis_p.insert("SubMesh".into(), DataValue::Str("demonform".into()));
-                mtg.notifies.push(Notify {
-                    cls: "AnimNotify_SetSubmeshAlwaysVisible_C".into(),
-                    inst: None,
-                    t: t0,
-                    dur: always_dur,
-                    state: true,
-                    tick: NotifyTick::Queued,
-                    track: 9,
-                    p: vis_p,
-                    seq: None,
-                    slot: None,
-                });
-            } else if let Some(ref g_tag) = guitar_sub_tag
-                && (is_attack_slot || src_low.contains("guitar") || src_low.contains("musical"))
-            {
-                let mut gp = DataProps::new();
-                gp.insert("SubmeshTag".into(), DataValue::Str(g_tag.clone()));
-                gp.insert("Visible".into(), DataValue::Bool(true));
-                gp.insert("ReverseAtNotifyEnd".into(), DataValue::Bool(true));
-                gp.insert("ReverseWhenAnimBlendsOut".into(), DataValue::Bool(true));
-                gp.insert("key".into(), DataValue::Str(format!("guitar_{mname}")));
-                mtg.notifies.push(Notify {
-                    cls: "AnimNotify_SetSubmeshVisibility_C".into(),
-                    inst: None,
-                    t: 0.0,
-                    dur: (new_len - 0.02).max(0.1),
-                    state: true,
-                    tick: NotifyTick::Queued,
-                    track: 8,
-                    p: gp,
-                    seq: None,
-                    slot: None,
-                });
+            // Apply Marceline's REAL UE5 MvsHitboxSetAnimNotifyState active windows when decoded!
+            if is_attack_slot {
+                let template = mtg
+                    .notifies
+                    .iter()
+                    .find(|n| n.cls.to_ascii_lowercase().contains("hitframe"))
+                    .cloned()
+                    .or_else(|| hitframe_template.clone());
+                if !src.hitbox_windows.is_empty()
+                    && let Some(tpl) = template
+                {
+                    mtg.notifies.retain(|n| !n.cls.to_ascii_lowercase().contains("hitframe"));
+                    for &(t0, dur) in &src.hitbox_windows {
+                        let mut hf = tpl.clone();
+                        hf.t = t0.clamp(0.0, (new_len - 0.04).max(0.0));
+                        hf.dur = dur.clamp(0.04, (new_len - hf.t).max(0.04));
+                        mtg.notifies.push(hf);
+                    }
+                } else if !mtg.notifies.iter().any(|n| n.cls.to_ascii_lowercase().contains("hitframe"))
+                    && let Some(mut hf) = template
+                {
+                    hf.t = (new_len * 0.22).min((new_len - 0.05).max(0.0));
+                    hf.dur = (new_len * 0.35).clamp(0.08, (new_len - hf.t).max(0.05));
+                    mtg.notifies.push(hf);
+                }
             }
 
             if let Some(sl) = slot_info {
                 let hits = mtg.notifies.iter().filter(|n| n.cls.to_ascii_lowercase().contains("hitframe")).count();
                 binding_log.push(format!(
-                    "[{}/{}/{}/#{}] {} -> {} (len={:.2}s, hitframes={hits}{})",
+                    "[{}/{}/{}/#{}] {} -> {} (len={:.2}s, hitframes={hits}, ue5_hits={})",
                     if sl.is_air { "Air" } else { "Gnd" },
                     sl.button,
                     sl.direction,
@@ -1722,7 +1703,7 @@ fn patch_char_data(
                     mname,
                     src.asset_name,
                     new_len,
-                    if wants_demon { ", DEMON" } else { "" }
+                    src.hitbox_windows.len(),
                 ));
             }
         }
@@ -1840,15 +1821,6 @@ fn build_fighter_entry(
                 });
                 per_mesh.insert(sub_key.clone(), make_skin_mesh(sub_path, sub_mats));
             }
-        }
-        if let Some(demon_path) = find_demon_form_mesh(mesh_meta) {
-            look_subs.push(SubMesh {
-                key: "DemonForm".into(),
-                mesh: asset_short(&demon_path).to_owned(),
-                path: Some(demon_path.clone()),
-                tags: Vec::new(),
-            });
-            per_mesh.insert("DemonForm".into(), make_skin_mesh(&demon_path, &[]));
         }
 
         looks.insert(
@@ -2233,42 +2205,31 @@ fn parse_ue_montage(object_path: &str, props: &IndexMap<String, UeValue>) -> Opt
         }
     }
 
-    Some(DecodedMontage { asset_name, length, rate_scale, segments, sections })
-}
-
-fn summarize_branch_group(object_path: &str, props: &IndexMap<String, UeValue>) -> DecodedBranchGroup {
-    let asset_name = asset_short(object_path).to_owned();
-    let mut parts = Vec::new();
-    if let Some(bgs) = props.get("BranchGroups").and_then(UeValue::as_array)
-        && !bgs.is_empty()
-    {
-        let names: Vec<String> =
-            bgs.iter().filter_map(UeValue::as_object_path).map(|p| asset_short(&p).to_owned()).collect();
-        parts.push(format!("sub={names:?}"));
-    }
-    if let Some(branches) = props.get("Branches").and_then(UeValue::as_array) {
-        let mut bs = Vec::new();
-        for b in branches.iter().filter_map(UeValue::as_struct).take(12) {
-            let btn = b.get("Button").or_else(|| b.get("RequiredButtonInput")).and_then(UeValue::as_str).unwrap_or("?");
-            let dir =
-                b.get("Direction").or_else(|| b.get("RequiredDirectionInput")).and_then(UeValue::as_str).unwrap_or("?");
-            let target = b
-                .get("Action")
-                .or_else(|| b.get("Attack"))
-                .or_else(|| b.get("Ability"))
-                .or_else(|| b.get("Montage"))
+    let mut hitbox_windows = Vec::new();
+    if let Some(notifies) = props.get("Notifies").and_then(UeValue::as_array) {
+        for n in notifies.iter().filter_map(UeValue::as_struct) {
+            let cls = n
+                .get("NotifyStateClass")
+                .or_else(|| n.get("Notify"))
                 .and_then(UeValue::as_object_path)
-                .map(|p| asset_short(&p).to_owned())
-                .unwrap_or_else(|| "?".into());
-            bs.push(format!("{btn}/{dir}->{target}"));
+                .unwrap_or_default();
+            if !cls.to_ascii_lowercase().contains("hitbox") {
+                continue;
+            }
+            let seg_begin = ue_f64(n.get("SegmentBeginTime"), 0.0);
+            let link_val = ue_f64(n.get("LinkValue"), f64::NAN);
+            let t0 = if link_val.is_finite() {
+                link_val
+            } else {
+                ue_f64(n.get("Time"), ue_f64(n.get("TriggerTimeOffset"), 0.0)) + seg_begin
+            }
+            .clamp(0.0, length);
+            let dur = ue_f64(n.get("Duration"), 0.1).max(0.04);
+            hitbox_windows.push((t0, dur));
         }
-        parts.push(format!("branches({}): {}", branches.len(), bs.join(", ")));
     }
-    if parts.is_empty() {
-        let keys: Vec<&str> = props.keys().map(String::as_str).collect();
-        parts.push(format!("props={keys:?}"));
-    }
-    DecodedBranchGroup { asset_name, summary: parts.join("; ") }
+
+    Some(DecodedMontage { asset_name, length, rate_scale, segments, sections, hitbox_windows })
 }
 
 fn pick_best_montage<'a>(montages: &'a [DecodedMontage], query: &str) -> Option<&'a DecodedMontage> {
@@ -2280,6 +2241,18 @@ fn pick_best_montage<'a>(montages: &'a [DecodedMontage], query: &str) -> Option<
         || q.contains("rage")
         || q.contains("super")
         || q.contains("kick");
+    let want_attack = q.contains("attack")
+        || q.contains("atk")
+        || q.contains("heavy")
+        || q.contains("light")
+        || q.contains("jab")
+        || q.contains("combo")
+        || q.contains("tilt")
+        || q.contains("spike")
+        || q.contains("knee")
+        || q.contains("punch")
+        || q.contains("uppercut")
+        || q.contains("stomp");
     let want_up = q.contains("_up") || q.contains("up_") || q.ends_with("up") || q.contains("uppercut");
     let want_down = q.contains("_down") || q.contains("down_") || q.ends_with("down") || q.contains("stomp");
     let want_side = q.contains("side") || q.contains("forward") || q.contains("fwd");
@@ -2289,6 +2262,10 @@ fn pick_best_montage<'a>(montages: &'a [DecodedMontage], query: &str) -> Option<
     let want_victory = q.contains("victory") || q.contains("win");
     let want_defeat = q.contains("defeat") || q.contains("lose");
     let want_intro = q.contains("intro");
+    // Never map an unrecognized non-combat montage (e.g. a locomotion/dash/system montage) onto an Attack montage!
+    if !want_attack && !want_special && !want_dodge && !want_taunt && !want_victory && !want_defeat && !want_intro {
+        return None;
+    }
 
     let mut best: Option<(i32, &'a DecodedMontage)> = None;
     for m in montages {
@@ -2341,7 +2318,7 @@ fn pick_best_montage<'a>(montages: &'a [DecodedMontage], query: &str) -> Option<
             } else {
                 -10
             };
-        } else if !want_dodge && !want_taunt && !want_victory && !want_defeat && !want_intro {
+        } else if want_attack {
             score += if is_attack && !is_special {
                 20
             } else if is_special {
