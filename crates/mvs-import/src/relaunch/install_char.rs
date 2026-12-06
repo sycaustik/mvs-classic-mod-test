@@ -366,6 +366,45 @@ pub fn install_relaunch_character(
                 "AnimMontage" => {
                     if let Ok(obj) = catch_res(|| read_export_object(&raw, exp.index, &cx)) {
                         let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
+                        let name = asset_short(&obj_path);
+                        let low = name.to_ascii_lowercase();
+                        if fad_probes.len() < 10
+                            && (low.contains("combo1")
+                                || low.contains("attack_up")
+                                || low.contains("attack_neutral")
+                                || low.contains("special_down_intro")
+                                || low.contains("special_forward_montage")
+                                || low.contains("special_up_intro"))
+                        {
+                            let inner: Vec<String> = hdr
+                                .resolved_exports(mount.global_script.as_ref())
+                                .into_iter()
+                                .filter(|e| !e.is_top_level)
+                                .map(|e| {
+                                    let cls = e.class_path.rsplit(['.', ':']).next().unwrap_or(&e.class_path);
+                                    let lc = cls.to_ascii_lowercase();
+                                    if (lc.contains("hit")
+                                        || lc.contains("spawn")
+                                        || lc.contains("move")
+                                        || lc.contains("branch")
+                                        || lc.contains("attack")
+                                        || lc.contains("vis")
+                                        || lc.contains("mesh"))
+                                        && let Ok((ip, _)) =
+                                            catch_res(|| read_export_object_partial(&raw, e.index, &cx))
+                                    {
+                                        let ks: Vec<&str> = ip.keys().map(String::as_str).take(6).collect();
+                                        return format!("{cls}{ks:?}");
+                                    }
+                                    cls.to_owned()
+                                })
+                                .collect();
+                            fad_probes.push(format!(
+                                "MTG {name}: inner({}): {}",
+                                inner.len(),
+                                inner.iter().take(14).cloned().collect::<Vec<_>>().join(", ")
+                            ));
+                        }
                         if let Some(m) = parse_ue_montage(&obj_path, &obj.props) {
                             decoded_montages.push(m);
                         }
@@ -1028,7 +1067,6 @@ fn is_generic_combat_notify(cls: &str) -> bool {
         || low.contains("playmontagenotify")
         || low.contains("evade")
         || low.contains("invincib")
-        || low.contains("armor")
         || low.contains("cancel")
         || low.contains("friction")
         || low.contains("velocity")
@@ -1349,34 +1387,66 @@ fn patch_char_data(
             cd.fighter.paths.clips.insert(a.asset_name.clone(), a.object_path.clone());
         }
 
-        // Explicitly bind `cd.def.anim` locomotion clips so she stands upright at idle (never crouching!) and runs/jumps cleanly.
-        let pick_name = |q: &str| pick_best_anim(anim_metas, q).map(|a| a.asset_name.clone());
-        let set_if = |slot: &mut Option<String>, q: &str| {
-            if slot.is_some()
-                && let Some(n) = pick_name(q)
-            {
+        // Clear donor alternate AnimSets (e.g. Shaggy Rage AnimSet) so only our remapped AnimSet runs.
+        cd.def.anim_sets = None;
+        cd.fighter.anim_sets = None;
+
+        // Explicitly bind `cd.def.anim` locomotion clips to exact Relaunch `Nav_*` and `HR_*` sequences!
+        let find_anim = |needles: &[&str]| -> Option<String> {
+            for needle in needles {
+                if let Some(a) = anim_metas.iter().find(|a| {
+                    let l = a.asset_name.to_ascii_lowercase();
+                    !is_banned_dash_attack(&l) && l.ends_with(needle)
+                }) {
+                    return Some(a.asset_name.clone());
+                }
+            }
+            for needle in needles {
+                if let Some(a) = anim_metas.iter().find(|a| {
+                    let l = a.asset_name.to_ascii_lowercase();
+                    !is_banned_dash_attack(&l) && !l.contains("attack") && !l.contains("special") && l.contains(needle)
+                }) {
+                    return Some(a.asset_name.clone());
+                }
+            }
+            None
+        };
+        let set_exact = |slot: &mut Option<String>, needles: &[&str]| {
+            if let Some(n) = find_anim(needles) {
                 *slot = Some(n);
             }
         };
-        set_if(&mut cd.def.anim.idle, "standing_idle");
-        set_if(&mut cd.def.anim.idle_land, "land");
-        set_if(&mut cd.def.anim.crouch, "crouch_idle");
-        set_if(&mut cd.def.anim.crouch_in, "crouch_enter");
-        set_if(&mut cd.def.anim.crouch_out, "crouch_exit");
-        set_if(&mut cd.def.anim.crouch_land, "crouch_idle");
-        set_if(&mut cd.def.anim.run, "run_loop");
-        set_if(&mut cd.def.anim.run_stop, "run_stop");
-        set_if(&mut cd.def.anim.run_land, "land");
-        set_if(&mut cd.def.anim.jump1, "jump");
-        set_if(&mut cd.def.anim.jump2, "jump");
-        set_if(&mut cd.def.anim.fall, "fall");
-        set_if(&mut cd.def.anim.fast_fall, "fall");
-        set_if(&mut cd.def.anim.wall_enter, "wall");
-        set_if(&mut cd.def.anim.wall_idle, "wall");
-        set_if(&mut cd.def.anim.hr_front, "hit");
-        set_if(&mut cd.def.anim.hr_back, "hit");
-        set_if(&mut cd.def.anim.fly_back, "tumble");
-        set_if(&mut cd.def.anim.fly_forward, "tumble");
+        set_exact(&mut cd.def.anim.idle, &["_nav_idle", "nav_idle"]);
+        set_exact(&mut cd.def.anim.alt_enter, &["_nav_idlealt_enter"]);
+        set_exact(&mut cd.def.anim.alt_loop, &["_nav_idlealt"]);
+        set_exact(&mut cd.def.anim.idle_land, &["_nav_idle_land", "_land"]);
+        set_exact(&mut cd.def.anim.crouch, &["_nav_crouch_idle", "crouch_idle"]);
+        set_exact(&mut cd.def.anim.crouch_in, &["_nav_crouch_in", "crouch_in"]);
+        set_exact(&mut cd.def.anim.crouch_out, &["_nav_crouch_out", "crouch_out"]);
+        set_exact(&mut cd.def.anim.crouch_land, &["_nav_crouch_idle", "crouch_idle"]);
+        set_exact(&mut cd.def.anim.run, &["_nav_run", "nav_run"]);
+        set_exact(&mut cd.def.anim.run_stop, &["_nav_run_stop", "run_stop"]);
+        set_exact(&mut cd.def.anim.run_land, &["_nav_run_land", "_nav_idle_land"]);
+        set_exact(&mut cd.def.anim.jump1, &["_nav_jump", "nav_jump"]);
+        set_exact(&mut cd.def.anim.jump2, &["_nav_doublejump", "_nav_jump"]);
+        set_exact(&mut cd.def.anim.fall, &["_nav_fall", "nav_fall"]);
+        set_exact(&mut cd.def.anim.fast_fall, &["_nav_fastfall", "_nav_fall"]);
+        set_exact(&mut cd.def.anim.wall_enter, &["_nav_wall_enter"]);
+        set_exact(&mut cd.def.anim.wall_idle, &["_nav_wall_idle"]);
+        set_exact(&mut cd.def.anim.hr_front, &["_hr_01"]);
+        set_exact(&mut cd.def.anim.hr_back, &["_hr_02", "_hr_01"]);
+        set_exact(&mut cd.def.anim.fly_back, &["_hr_flybackb"]);
+        set_exact(&mut cd.def.anim.fly_forward, &["_hr_flybackf"]);
+        set_exact(&mut cd.def.anim.fly_back_intro, &["_hr_flybackb_enter"]);
+        set_exact(&mut cd.def.anim.fly_forward_intro, &["_hr_flybackf_enter"]);
+        set_exact(&mut cd.def.anim.wall_bounce_back, &["_hr_bounceb"]);
+        set_exact(&mut cd.def.anim.wall_bounce_front, &["_hr_bouncef"]);
+        set_exact(&mut cd.def.anim.floor_bounce_back, &["_hr_bounceb"]);
+        set_exact(&mut cd.def.anim.floor_bounce_front, &["_hr_bouncef"]);
+        set_exact(&mut cd.def.anim.recover, &["_hr_hardland"]);
+        cd.def.anim.hr_n =
+            vec![find_anim(&["_hr_01"]), find_anim(&["_hr_02"]), find_anim(&["_hr_03"]), find_anim(&["_hr_04"])];
+        cd.def.anim.looping.clear();
     }
 
     // Grab a clean donor `AnimNotify_Hitframe_C` template so specials that replaced non-damaging donor moves
@@ -1476,6 +1546,23 @@ fn patch_char_data(
             if wants_demon {
                 let t0 = (new_len * 0.08).min((new_len - 0.1).max(0.0));
                 let dur = (new_len * 0.80).clamp(0.15, (new_len - t0).max(0.05));
+                // Show DemonForm on begin and RE-HIDE it on end (`ReverseAtNotifyEnd = true`).
+                let mut sub_p = DataProps::new();
+                sub_p.insert("SubmeshTag".into(), DataValue::Str("demonform".into()));
+                sub_p.insert("Visible".into(), DataValue::Bool(true));
+                sub_p.insert("ReverseAtNotifyEnd".into(), DataValue::Bool(true));
+                mtg.notifies.push(Notify {
+                    cls: "AnimNotify_SetSubmeshVisibility_C".into(),
+                    inst: None,
+                    t: t0,
+                    dur,
+                    state: true,
+                    tick: NotifyTick::Queued,
+                    track: 9,
+                    p: sub_p,
+                    seq: None,
+                    slot: None,
+                });
                 mtg.notifies.push(Notify {
                     cls: "AnimNotify_AddInvisibility_C".into(),
                     inst: None,
@@ -1506,9 +1593,11 @@ fn patch_char_data(
                 && (is_attack_slot || src_low.contains("guitar") || src_low.contains("musical"))
             {
                 let mut gp = DataProps::new();
-                gp.insert("SubMesh".into(), DataValue::Str(g_tag.clone()));
+                gp.insert("SubmeshTag".into(), DataValue::Str(g_tag.clone()));
+                gp.insert("Visible".into(), DataValue::Bool(true));
+                gp.insert("ReverseAtNotifyEnd".into(), DataValue::Bool(true));
                 mtg.notifies.push(Notify {
-                    cls: "AnimNotify_SetSubmeshAlwaysVisible_C".into(),
+                    cls: "AnimNotify_SetSubmeshVisibility_C".into(),
                     inst: None,
                     t: 0.0,
                     dur: (new_len - 0.02).max(0.1),
