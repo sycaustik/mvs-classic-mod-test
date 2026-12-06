@@ -670,20 +670,22 @@ fn tail_hex_hint(raw: &[u8], export_idx: usize, cx: &PropContext<'_>, max_bytes:
                 let tail = &slice[obj.tail_offset..];
                 let hex: Vec<String> = tail.iter().take(max_bytes).map(|b| format!("{b:02x}")).collect();
                 format!(
-                    " [props={}, tail_off={}, tail_len={}, head={}]",
+                    " [props={}, tail_off={}, tail_len={}, bdm={}, head={}]",
                     obj.props.len(),
                     obj.tail_offset,
                     tail.len(),
+                    cx.hdr.bulk_data_map.len(),
                     hex.join(" ")
                 )
             }
             Err(_) => {
                 let hex: Vec<String> = slice.iter().take(max_bytes.min(24)).map(|b| format!("{b:02x}")).collect();
                 format!(
-                    " [slice_len={}, hdr={}, cooked_hdr={}, slice_head={}]",
+                    " [slice_len={}, hdr={}, cooked_hdr={}, bdm={}, slice_head={}]",
                     slice.len(),
                     cx.hdr.header_size,
                     cx.hdr.cooked_header_size,
+                    cx.hdr.bulk_data_map.len(),
                     hex.join(" ")
                 )
             }

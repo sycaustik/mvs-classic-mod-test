@@ -27,7 +27,7 @@ pub use global::{GlobalScriptObjects, MappedName, NameBatch, PackageObjectIndex}
 pub use props::{DecodedObject, PropContext, UeValue};
 pub use toc::{ChunkId, ChunkType, Toc, TocHeader};
 pub use usmap::{UnversionedHeader, Usmap, UsmapPropType, UsmapProperty, UsmapStruct};
-pub use zen::{ZenExportInfo, ZenPackageHeader, ZenSummaryVersion};
+pub use zen::{BulkDataMapEntry, ZenExportInfo, ZenPackageHeader, ZenSummaryVersion};
 
 /// Errors produced while reading UE5 IoStore containers, Zen packages, or `.usmap` schemas.
 #[derive(Debug, thiserror::Error)]

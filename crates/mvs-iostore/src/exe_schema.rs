@@ -135,6 +135,7 @@ pub fn extract_usmap_from_exe_bytes(exe: &[u8]) -> Result<ExeSchemaReport> {
     let mut unresolved_struct_refs = 0usize;
     let mut map_key_first_hits = 0usize;
     let mut map_val_first_hits = 0usize;
+    let mut skipped_editor_only = 0usize;
 
     let mut structs_extracted = 0usize;
     for s in struct_sites {
@@ -157,6 +158,7 @@ pub fn extract_usmap_from_exe_bytes(exe: &[u8]) -> Result<ExeSchemaReport> {
             &mut unresolved_struct_refs,
             &mut map_key_first_hits,
             &mut map_val_first_hits,
+            &mut skipped_editor_only,
         );
         insert_preferred_struct(&mut structs, UsmapStruct { name: name.clone(), super_struct, prop_count, properties });
         structs_extracted += 1;
@@ -183,6 +185,7 @@ pub fn extract_usmap_from_exe_bytes(exe: &[u8]) -> Result<ExeSchemaReport> {
             &mut unresolved_struct_refs,
             &mut map_key_first_hits,
             &mut map_val_first_hits,
+            &mut skipped_editor_only,
         );
         insert_preferred_struct(&mut structs, UsmapStruct { name: name.clone(), super_struct, prop_count, properties });
         classes_extracted += 1;
@@ -201,7 +204,7 @@ pub fn extract_usmap_from_exe_bytes(exe: &[u8]) -> Result<ExeSchemaReport> {
     let layout_summary = format!(
         "enum({enum_layout_desc}), struct(name+{:#x},super+{:#x},props+{:#x},cnt+{:#x}), \
          prop(flags+{:#x},dim+{:#x}/{}b,off+{:#x}/{}b,sref+{:?},eref+{:?}), \
-         class(deps+{:#x},props+{:#x},{:?},matched={}/{},rcx={},prefix={}), unresolved_sref={}, map_key_order={}:{}",
+         class(deps+{:#x},props+{:#x},{:?},matched={}/{},rcx={},prefix={}), unresolved_sref={}, skipped_editor={}, map_key_order={}:{}",
         sl.name_off,
         sl.super_func_off,
         sl.prop_array_off,
@@ -221,6 +224,7 @@ pub fn extract_usmap_from_exe_bytes(exe: &[u8]) -> Result<ExeSchemaReport> {
         rcx_locked,
         strip_prefix,
         unresolved_struct_refs,
+        skipped_editor_only,
         map_key_first_hits,
         map_val_first_hits,
     );
@@ -1205,7 +1209,7 @@ fn calibrate_class_params(
                         let Some(nva) = pe.read_u64_rva(prva) else { continue };
                         let Some(pname) = pe.read_cstr_va(nva, 128) else { continue };
                         let Some(flags) = pe.read_u32_rva(prva + pl.flags_off) else { continue };
-                        if looks_like_ident(pname) && (flags & 0x3F) <= 0x23 {
+                        if looks_like_ident(pname) && (flags & 0x3F) <= 0x24 {
                             valid_props += 1;
                             if (cname == "MaterialInstance" && pname == "Parent")
                                 || (cname == "Texture" && pname == "SRGB")
@@ -1233,10 +1237,14 @@ fn calibrate_class_params(
 
 // --- Step 5: Exact backward UHT `ConstructFProperties` property tree decoder ---
 
+/// `EPropertyFlags::CPF_EditorOnly` — excluded from UE5 cooked `FUnversionedStructSchema`.
+const CPF_EDITOR_ONLY: u64 = 0x0000_0008_0000_0000;
+
 struct ParsedProp {
     name: String,
     array_dim: u16,
     ty: UsmapPropType,
+    editor_only: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1249,6 +1257,7 @@ fn decode_property_list(
     unresolved_struct_refs: &mut usize,
     map_key_first_hits: &mut usize,
     map_val_first_hits: &mut usize,
+    skipped_editor_only: &mut usize,
 ) -> (u16, Vec<UsmapProperty>) {
     let mut cursor = prop_ptrs.len();
     let mut top = Vec::new();
@@ -1267,6 +1276,10 @@ fn decode_property_list(
         ) else {
             break;
         };
+        if p.editor_only {
+            *skipped_editor_only += 1;
+            continue;
+        }
         top.push(p);
     }
     // UECodeGen_Private::ConstructFProperties walks PropertyArray backwards and prepends each top-level property
@@ -1304,6 +1317,8 @@ fn pop_property(
     let prva = pe.va_to_rva(pva)?;
     let nva = pe.read_u64_rva(prva)?;
     let name = pe.read_cstr_va(nva, 160)?.to_owned();
+    let editor_only =
+        pl.flags_off >= 8 && pe.read_u64_rva(prva + pl.flags_off - 8).is_some_and(|pf| (pf & CPF_EDITOR_ONLY) != 0);
     let flags = pe.read_u32_rva(prva + pl.flags_off)?;
     let code = flags & 0x3F;
     let raw_dim = read_dim_or_off(pe, prva + pl.array_dim_off, pl.array_dim_u16).unwrap_or(1);
@@ -1468,12 +1483,12 @@ fn pop_property(
             )?;
             UsmapPropType::Optional(Box::new(inner.ty))
         }
-        0x22 => UsmapPropType::Utf8Str,
-        0x23 => UsmapPropType::AnsiStr,
+        0x23 => UsmapPropType::Utf8Str,
+        0x24 => UsmapPropType::AnsiStr,
         _ => return None,
     };
 
-    Some(ParsedProp { name, array_dim, ty })
+    Some(ParsedProp { name, array_dim, ty, editor_only })
 }
 
 // --- Small low-level readers ---
@@ -1680,18 +1695,31 @@ mod tests {
         let pi_params_va = alloc_bytes(&mut rdata, &mut rpos, &pi_params, 8);
         let z_param_item = emit_z_construct(fn_construct_struct, pi_params_va);
 
-        // 4. Class: UMaterialInstance { Parent: Object, Items: Array<ParamItem>, Tags: Map<Name, Float> }
+        // 4. Class: UMaterialInstance { Parent: Object, Items: Array<ParamItem>, Weights: Map<Name, Float>,
+        //    plus an editor-only property that must be excluded from the cooked schema }
         let p_parent = emit_prop(&mut rdata, &mut rpos, "Parent", 0x12, 1, 0, 0);
+        let p_editor_only = {
+            let nva = alloc_cstr(&mut rdata, &mut rpos, "EditorComment");
+            let mut buf = vec![0u8; 0x40];
+            buf[0x00..0x08].copy_from_slice(&nva.to_le_bytes());
+            buf[0x10..0x18].copy_from_slice(&CPF_EDITOR_ONLY.to_le_bytes());
+            buf[0x18..0x1C].copy_from_slice(&0x15u32.to_le_bytes()); // Str
+            buf[0x30..0x32].copy_from_slice(&1u16.to_le_bytes());
+            alloc_bytes(&mut rdata, &mut rpos, &buf, 8)
+        };
         let p_item_elem = emit_prop(&mut rdata, &mut rpos, "Items", 0x19, 1, 0, z_param_item);
         let p_items = emit_prop(&mut rdata, &mut rpos, "Items", 0x16, 1, 8, 0);
         let p_map_val = emit_prop(&mut rdata, &mut rpos, "Weights", 0x0A, 1, 0, 0);
         let p_map_key = emit_prop(&mut rdata, &mut rpos, "Weights_Key", 0x14, 1, 0, 0);
         let p_map = emit_prop(&mut rdata, &mut rpos, "Weights", 0x17, 1, 24, 0);
-        let mi_props_va =
-            emit_ptr_table(&mut rdata, &mut rpos, &[p_parent, p_item_elem, p_items, p_map_val, p_map_key, p_map]);
+        let mi_props_va = emit_ptr_table(
+            &mut rdata,
+            &mut rpos,
+            &[p_parent, p_editor_only, p_item_elem, p_items, p_map_val, p_map_key, p_map],
+        );
         let mut mi_params = vec![0u8; 0x50];
         mi_params[0x28..0x30].copy_from_slice(&mi_props_va.to_le_bytes());
-        mi_params[0x40..0x44].copy_from_slice(&6i32.to_le_bytes());
+        mi_params[0x40..0x44].copy_from_slice(&7i32.to_le_bytes());
         let mi_params_va = alloc_bytes(&mut rdata, &mut rpos, &mi_params, 8);
         let z_mi = emit_z_construct(fn_construct_class, mi_params_va);
 
@@ -1758,13 +1786,15 @@ mod tests {
         assert_eq!(rep.enums_extracted, 1);
         assert_eq!(rep.structs_extracted, 2);
         assert_eq!(rep.classes_extracted, 2);
+        assert!(rep.layout_summary.contains("skipped_editor=1"));
         assert_eq!(rep.usmap.enums["EBlendMode"].get(&1).map(String::as_str), Some("BLEND_Masked"));
 
+        // UE5 FUnversionedStructSchema orders most-derived properties first, then super properties.
         let flat = rep.usmap.flattened_properties("MaterialInstanceConstant").unwrap();
         let names: Vec<&str> = flat.iter().map(|(p, _)| p.name.as_str()).collect();
-        assert_eq!(names, vec!["Parent", "Items", "Weights", "Score"]);
-        assert_eq!(flat[2].0.ty, UsmapPropType::Map(Box::new(UsmapPropType::Name), Box::new(UsmapPropType::Float)));
-        assert_eq!(flat[3].0.ty, UsmapPropType::Double);
+        assert_eq!(names, vec!["Score", "Parent", "Items", "Weights"]);
+        assert_eq!(flat[0].0.ty, UsmapPropType::Double);
+        assert_eq!(flat[3].0.ty, UsmapPropType::Map(Box::new(UsmapPropType::Name), Box::new(UsmapPropType::Float)));
 
         // Round-trip: decode an unversioned MaterialInstanceConstant export using the extracted Usmap!
         let pkg_names = encode_name_batch(&["/Game/Test/MI_Test", "MI_Test", "MaterialInstanceConstant", "ScaleParam"]);
@@ -1773,10 +1803,16 @@ mod tests {
         let bundle_off = exp_off + 72;
 
         let mut exp = Vec::new();
-        // FUnversionedHeader on MaterialInstanceConstant: skip=1 (skip Parent), value_num=3 (Items, Weights, Score), is_last=1
-        let frag: u16 = 1 | 0x100 | (3 << 9);
-        exp.extend_from_slice(&frag.to_le_bytes());
-        // Slot 1: Items = [ ParamItem { Tint=(0.5, 0.25, 0.0, 1.0), Blend=BLEND_Masked(1) } ]
+        // FUnversionedHeader on MaterialInstanceConstant:
+        // Fragment 1: skip=0, value_num=1 (slot 0: Score), is_last=0
+        // Fragment 2: skip=1 (skip slot 1: Parent), value_num=2 (slots 2,3: Items, Weights), is_last=1
+        let frag1: u16 = 1 << 9;
+        let frag2: u16 = 1 | 0x100 | (2 << 9);
+        exp.extend_from_slice(&frag1.to_le_bytes());
+        exp.extend_from_slice(&frag2.to_le_bytes());
+        // Slot 0: Score = 42.5 (f64 LWC)
+        exp.extend_from_slice(&42.5f64.to_le_bytes());
+        // Slot 2: Items = [ ParamItem { Tint=(0.5, 0.25, 0.0, 1.0), Blend=BLEND_Masked(1) } ]
         exp.extend_from_slice(&1i32.to_le_bytes()); // array count = 1
         let pi_frag: u16 = 0x100 | (2 << 9); // skip=0, value_num=2, is_last=1
         exp.extend_from_slice(&pi_frag.to_le_bytes());
@@ -1784,14 +1820,12 @@ mod tests {
             exp.extend_from_slice(&f.to_le_bytes());
         }
         exp.push(1); // Blend = 1 (BLEND_Masked)
-        // Slot 2: Weights = { "ScaleParam": 2.5 }
+        // Slot 3: Weights = { "ScaleParam": 2.5 }
         exp.extend_from_slice(&0i32.to_le_bytes()); // removed = 0
         exp.extend_from_slice(&1i32.to_le_bytes()); // count = 1
         exp.extend_from_slice(&3u32.to_le_bytes()); // "ScaleParam"
         exp.extend_from_slice(&0u32.to_le_bytes());
         exp.extend_from_slice(&2.5f32.to_le_bytes());
-        // Slot 3: Score = 42.5 (f64 LWC)
-        exp.extend_from_slice(&42.5f64.to_le_bytes());
         // bHasGuid = 0
         exp.extend_from_slice(&0u32.to_le_bytes());
 

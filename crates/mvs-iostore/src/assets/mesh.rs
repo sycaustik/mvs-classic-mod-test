@@ -204,10 +204,14 @@ pub fn read_skeletal_mesh(
     }
     let mut lods = Vec::with_capacity(lod_count);
     for li in 0..lod_count {
-        let lod = read_lod_render_data(&mut r, &path, li, has_vertex_colors, package_id, set, (raw, cx.hdr), opts)?;
-        if let Some(mut lod) = lod {
-            lod.screen_size = lod_screen_sizes.get(li).copied().unwrap_or(0.0);
-            lods.push(lod);
+        match read_lod_render_data(&mut r, &path, li, has_vertex_colors, package_id, set, (raw, cx.hdr), opts) {
+            Ok(Some(mut lod)) => {
+                lod.screen_size = lod_screen_sizes.get(li).copied().unwrap_or(0.0);
+                lods.push(lod);
+            }
+            Ok(None) => {}
+            Err(_) if !lods.is_empty() => break,
+            Err(e) => return Err(e),
         }
     }
 
@@ -226,6 +230,62 @@ fn read_lod_render_data(
     opts: MeshReadOptions,
 ) -> Result<Option<UeSkelMeshLod>> {
     let strip = StripFlags::read(r)?;
+
+    if opts.has_lod_cooked_out_flag {
+        // UE 5.0+ FSkeletalMeshLODRenderData::SerializeRenderItem (new cooked format):
+        // bIsLODCookedOut (bool_u32), bInlined (bool_u32), RequiredBones, then when !av_stripped && !cooked_out:
+        // Sections, ActiveBoneIndices, BuffersSize (u32), and either inlined SerializeStreamedData or
+        // FBulkData (containing SerializeStreamedData) followed by SerializeAvailabilityInfo.
+        let cooked_out = r.bool_u32()?;
+        let inlined = r.bool_u32()?;
+        let required_bones = read_u16_vec(r, path, "RequiredBones")?;
+        if strip.av_stripped() || cooked_out {
+            return Ok(None);
+        }
+
+        let sec_count = usize::try_from(r.i32()?)
+            .map_err(|_| IoStoreError::Format(format!("{path}: LOD {li}: negative section count")))?;
+        if sec_count > 4096 || sec_count.checked_mul(32).is_none_or(|n| n > r.remaining()) {
+            return Err(IoStoreError::Format(format!(
+                "{path}: LOD {li}: implausible section count {sec_count} (remaining {}B)",
+                r.remaining()
+            )));
+        }
+        let mut sections = Vec::with_capacity(sec_count);
+        for _ in 0..sec_count {
+            sections.push(read_render_section(r, path, li, opts)?);
+        }
+        let has_cloth = sections.iter().any(|s| s.cloth);
+        let active_bone_indices = read_u16_vec(r, path, "ActiveBoneIndices")?;
+        let _buffers_size = r.u32()?;
+
+        let (index, position, vertex, weights, color) = if inlined {
+            read_streamed_lod_buffers(r, path, li, has_vertex_colors, opts)?
+        } else {
+            let (bhdr, place) = read_bulk_data(r, Some(pkg.1))?;
+            if bhdr.element_count <= 0 {
+                return Ok(None);
+            }
+            let streamed_bytes = resolve_bulk_bytes_in_pkg(&place, package_id, set, Some(pkg))?;
+            let mut sr = Reader::new(&streamed_bytes);
+            let bufs = read_streamed_lod_buffers(&mut sr, path, li, has_vertex_colors, opts)?;
+            skip_availability_info(r, has_cloth, opts)?;
+            bufs
+        };
+        return Ok(Some(UeSkelMeshLod {
+            screen_size: 0.0,
+            required_bones,
+            active_bone_indices,
+            sections,
+            index,
+            position,
+            vertex,
+            weights,
+            color,
+        }));
+    }
+
+    // Legacy UE4 SerializeRenderItem_Legacy path.
     let sec_count = usize::try_from(r.i32()?)
         .map_err(|_| IoStoreError::Format(format!("{path}: LOD {li}: negative section count")))?;
     if sec_count > 4096 || sec_count.checked_mul(32).is_none_or(|n| n > r.remaining()) {
@@ -243,49 +303,14 @@ fn read_lod_render_data(
     let active_bone_indices = read_u16_vec(r, path, "ActiveBoneIndices")?;
     let required_bones = read_u16_vec(r, path, "RequiredBones")?;
 
-    // If audio-visual data is stripped or LOD is cooked out, skip cleanly.
     if strip.av_stripped() {
         return Ok(None);
     }
 
-    // Cooked UE5 LODs serialize `bIsLODCookedOut` (u8) followed by `bInlined` (u8); when streamed, an FBulkData
-    // follows holding the exact same SerializeStreamedData payload.
-    if opts.has_lod_cooked_out_flag {
-        let cooked_out = r.bool_u8()?;
-        let inlined = r.bool_u8()?;
-        if cooked_out {
-            return Ok(None);
-        }
-        let (position, vertex, weights, color) = if inlined {
-            read_streamed_lod_buffers(r, path, li, has_vertex_colors, opts)?
-        } else {
-            let (_hdr, place) = read_bulk_data(r)?;
-            let streamed_bytes = resolve_bulk_bytes_in_pkg(&place, package_id, set, Some(pkg))?;
-            let mut sr = Reader::new(&streamed_bytes);
-            read_streamed_lod_buffers(&mut sr, path, li, has_vertex_colors, opts)?
-        };
-        return Ok(Some(UeSkelMeshLod {
-            screen_size: 0.0,
-            required_bones,
-            active_bone_indices,
-            sections,
-            index,
-            position,
-            vertex,
-            weights,
-            color,
-        }));
-    }
-
-    let inlined = r.bool_u8()?;
-    let (position, vertex, weights, color) = if inlined {
-        read_streamed_lod_buffers(r, path, li, has_vertex_colors, opts)?
-    } else {
-        let (_hdr, place) = read_bulk_data(r)?;
-        let streamed_bytes = resolve_bulk_bytes_in_pkg(&place, package_id, set, Some(pkg))?;
-        let mut sr = Reader::new(&streamed_bytes);
-        read_streamed_lod_buffers(&mut sr, path, li, has_vertex_colors, opts)?
-    };
+    let position = read_position_buffer(r, path, li)?;
+    let vertex = read_static_vertex_buffer(r, path, li)?;
+    let weights = read_skin_weight_buffer(r, path, li, opts)?;
+    let color = if has_vertex_colors { Some(read_color_buffer(r, path, li)?) } else { None };
 
     Ok(Some(UeSkelMeshLod {
         screen_size: 0.0,
@@ -340,7 +365,7 @@ fn read_render_section(r: &mut Reader<'_>, path: &str, li: usize, opts: MeshRead
 
     let bone_map = read_u16_vec(r, path, "BoneMap")?;
     let num_vertices = r.i32()?;
-    let max_bone_influences = r.i32()?;
+    let max_bone_influences = r.i32()? & 0x7FFF_FFFF;
     let _correspond_cloth = r.i16()?;
     // FClothingSectionData: AssetGuid (16) + AssetLodIndex (4)
     r.skip(20)?;
@@ -391,13 +416,33 @@ fn read_streamed_lod_buffers(
     li: usize,
     has_vertex_colors: bool,
     opts: MeshReadOptions,
-) -> Result<(UePositionBuffer, UeStaticVertexBuffer, UeSkinWeightBuffer, Option<UeColorBuffer>)> {
+) -> Result<(UeIndexBuffer, UePositionBuffer, UeStaticVertexBuffer, UeSkinWeightBuffer, Option<UeColorBuffer>)> {
     let _strip = StripFlags::read(r)?;
+    let index = read_multisize_index_container(r, path, li)?;
     let position = read_position_buffer(r, path, li)?;
     let vertex = read_static_vertex_buffer(r, path, li)?;
     let weights = read_skin_weight_buffer(r, path, li, opts)?;
     let color = if has_vertex_colors { Some(read_color_buffer(r, path, li)?) } else { None };
-    Ok((position, vertex, weights, color))
+    Ok((index, position, vertex, weights, color))
+}
+
+fn skip_availability_info(r: &mut Reader<'_>, has_cloth: bool, opts: MeshReadOptions) -> Result<()> {
+    // FMultiSizeIndexContainer (5) + FStaticMeshVertexBuffer (16) + FPositionVertexBuffer (8)
+    // + FColorVertexBuffer (8) + FSkinWeightVertexBuffer::MetadataSize (24 or 28)
+    let skin_meta = if opts.has_16bit_bone_weights_flag { 28usize } else { 24usize };
+    r.skip(5 + 16 + 8 + 8 + skin_meta)?;
+    if has_cloth {
+        let num =
+            usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("cloth availability count negative".into()))?;
+        let cloth_bytes = num
+            .checked_mul(12)
+            .and_then(|n| n.checked_add(8))
+            .ok_or_else(|| IoStoreError::Format("cloth availability overflow".into()))?;
+        r.skip(cloth_bytes)?;
+    }
+    // FSkinWeightProfilesData::SerializeMetaData: TArray<FName> (8 bytes each)
+    skip_fixed_array(r, 8, "SkinWeightProfilesMeta")?;
+    Ok(())
 }
 
 fn read_position_buffer(r: &mut Reader<'_>, path: &str, li: usize) -> Result<UePositionBuffer> {
@@ -568,8 +613,12 @@ mod tests {
         // bCooked = 1, 1 LOD
         exp.extend_from_slice(&1u32.to_le_bytes());
         exp.extend_from_slice(&1i32.to_le_bytes());
-        // LOD 0 FStripDataFlags
+        // LOD 0 FStripDataFlags + bIsLODCookedOut (u32) + bInlined (u32) + RequiredBones [0]
         exp.extend_from_slice(&[1u8, 0u8]);
+        exp.extend_from_slice(&0u32.to_le_bytes()); // bIsLODCookedOut = false
+        exp.extend_from_slice(&1u32.to_le_bytes()); // bInlined = true
+        exp.extend_from_slice(&1i32.to_le_bytes());
+        exp.extend_from_slice(&0u16.to_le_bytes());
         // 1 section
         exp.extend_from_slice(&1i32.to_le_bytes());
         exp.extend_from_slice(&[1u8, 1u8]); // strip: class bit 1 set -> skip DupVerts
@@ -589,23 +638,18 @@ mod tests {
         exp.extend_from_slice(&(-1i16).to_le_bytes()); // cloth asset idx
         exp.extend_from_slice(&[0u8; 20]); // FClothingSectionData
         exp.extend_from_slice(&0u32.to_le_bytes()); // disabled = false
-        // FMultisizeIndexContainer: 2-byte indices [0, 1, 2]
+        // ActiveBoneIndices [0] + BuffersSize (u32)
+        exp.extend_from_slice(&1i32.to_le_bytes());
+        exp.extend_from_slice(&0u16.to_le_bytes());
+        exp.extend_from_slice(&0u32.to_le_bytes());
+        // SerializeStreamedData FStripDataFlags + FMultisizeIndexContainer (2-byte indices [0, 1, 2])
+        exp.extend_from_slice(&[1u8, 0u8]);
         exp.push(2);
         exp.extend_from_slice(&2i32.to_le_bytes());
         exp.extend_from_slice(&3i32.to_le_bytes());
         for idx in [0u16, 1, 2] {
             exp.extend_from_slice(&idx.to_le_bytes());
         }
-        // ActiveBoneIndices [0], RequiredBones [0]
-        for _ in 0..2 {
-            exp.extend_from_slice(&1i32.to_le_bytes());
-            exp.extend_from_slice(&0u16.to_le_bytes());
-        }
-        // bIsLODCookedOut = 0, bInlined = 1
-        exp.push(0);
-        exp.push(1);
-        // SerializeStreamedData FStripDataFlags
-        exp.extend_from_slice(&[1u8, 0u8]);
         // FPositionVertexBuffer: stride 12, 3 verts
         exp.extend_from_slice(&12i32.to_le_bytes());
         exp.extend_from_slice(&3i32.to_le_bytes());

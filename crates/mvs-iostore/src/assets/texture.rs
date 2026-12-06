@@ -160,18 +160,16 @@ fn read_platform_data(
 
     let mut mips = Vec::with_capacity(mip_count);
     for mi in 0..mip_count {
-        // UE5 cooked FTexture2DMipMap: no leading bCooked bool in UE 5.0+ (bCooked removed in VER_UE5_REMOVE_UNUSED_...),
-        // whereas UE 4.26 had a leading i32 bCooked=1. Detect cleanly: in UE5 FBulkData starts with BulkDataFlags
-        // (u32) where typical flags are >= 0x40 or == 0, whereas UE4 bCooked is 0x0000_0001 followed by flags!
-        // Peek first 4 bytes: if == 1 and next 4 bytes look like bulk flags (> 0), consume UE4 bCooked.
-        if r.remaining() >= 8 {
+        // UE5.2+ uses BulkDataMap 4-byte `dataIndex` (which can be 1!), so only run the UE4 `bCooked` peek when no
+        // BulkDataMap is present.
+        if pkg_hdr.bulk_data_map.is_empty() && r.remaining() >= 8 {
             let w0 = u32::from_le_bytes(r.data[r.pos..r.pos + 4].try_into().unwrap());
             let w1 = u32::from_le_bytes(r.data[r.pos + 4..r.pos + 8].try_into().unwrap());
             if w0 == 1 && (w1 & 0x0001_FFFF) != 0 && (w1 & !0x0001_FFFF) == 0 {
                 r.pos += 4;
             }
         }
-        let (_hdr, place) = read_bulk_data(r)?;
+        let (_hdr, place) = read_bulk_data(r, Some(pkg_hdr))?;
         let mw = r.i32()?;
         let mh = r.i32()?;
         let mz = r.i32()?;
@@ -299,5 +297,100 @@ mod tests {
         assert!(!tex.cube);
         assert_eq!(tex.mips.len(), 1);
         assert_eq!(tex.mips[0].bytes, dxt1_block);
+    }
+
+    #[test]
+    fn parses_ue52_bulk_data_map_indexed_texture2d() {
+        // UE 5.2 ZenPackage (44-byte summary) with a 2-entry BulkDataMap (indices 0 and 1, exercising dataIndex == 1
+        // so the legacy UE4 bCooked peek cannot swallow it) and 16-byte PlaceholderDerivedData.
+        let pkg_names = encode_name_batch(&["/Game/Characters/C031/T_C031_D", "T_C031_D", "None", "PF_DXT1"]);
+        let mip0 = [0xAAu8; 32]; // 8x8 DXT1 (4 blocks = 32B)
+        let mip1 = [0xBBu8; 8]; // 4x4 DXT1 (1 block = 8B)
+
+        let mut bdm = Vec::new();
+        bdm.extend_from_slice(&(64u64).to_le_bytes()); // 2 * 32B entries
+        for sz in [mip0.len() as u64, mip1.len() as u64] {
+            bdm.extend_from_slice(&0u64.to_le_bytes()); // serial_offset
+            bdm.extend_from_slice(&u64::MAX.to_le_bytes()); // duplicate_serial_offset
+            bdm.extend_from_slice(&sz.to_le_bytes()); // serial_size
+            bdm.extend_from_slice(&bulk_flags::FORCE_INLINE_PAYLOAD.to_le_bytes()); // flags
+            bdm.push(0); // cooked_index
+            bdm.extend_from_slice(&[0u8; 3]); // pad
+        }
+
+        let hash_off = 44 + pkg_names.len() + bdm.len();
+        let imp_off = hash_off;
+        let exp_off = imp_off;
+        let bundle_off = exp_off + 72;
+        let header_size = bundle_off;
+
+        let mut exp = Vec::new();
+        // Tagged props: None + bHasGuid = 0
+        exp.extend_from_slice(&2u32.to_le_bytes());
+        exp.extend_from_slice(&0u32.to_le_bytes());
+        exp.extend_from_slice(&0u32.to_le_bytes());
+        // UTexture + UTexture2D strips + bCooked=1
+        exp.extend_from_slice(&[1u8, 0u8, 1u8, 0u8]);
+        exp.extend_from_slice(&1u32.to_le_bytes());
+        // PF_DXT1 + SkipOffset
+        exp.extend_from_slice(&3u32.to_le_bytes());
+        exp.extend_from_slice(&0u32.to_le_bytes());
+        exp.extend_from_slice(&0i64.to_le_bytes());
+        // 16-byte UE5 PlaceholderDerivedData
+        exp.extend_from_slice(&[0u8; 16]);
+        // FTexturePlatformData: 8x8, packed=1, "PF_DXT1", first_mip=0, 2 mips
+        exp.extend_from_slice(&8i32.to_le_bytes());
+        exp.extend_from_slice(&8i32.to_le_bytes());
+        exp.extend_from_slice(&1u32.to_le_bytes());
+        write_fstring(&mut exp, "PF_DXT1");
+        exp.extend_from_slice(&0i32.to_le_bytes());
+        exp.extend_from_slice(&2i32.to_le_bytes());
+        // Mip 0: dataIndex = 0 + inline payload + 8x8x1
+        exp.extend_from_slice(&0i32.to_le_bytes());
+        exp.extend_from_slice(&mip0);
+        exp.extend_from_slice(&8i32.to_le_bytes());
+        exp.extend_from_slice(&8i32.to_le_bytes());
+        exp.extend_from_slice(&1i32.to_le_bytes());
+        // Mip 1: dataIndex = 1 + inline payload + 4x4x1
+        exp.extend_from_slice(&1i32.to_le_bytes());
+        exp.extend_from_slice(&mip1);
+        exp.extend_from_slice(&4i32.to_le_bytes());
+        exp.extend_from_slice(&4i32.to_le_bytes());
+        exp.extend_from_slice(&1i32.to_le_bytes());
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&(header_size as u32).to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&(header_size as u32).to_le_bytes());
+        raw.extend_from_slice(&(hash_off as i32).to_le_bytes());
+        raw.extend_from_slice(&(imp_off as i32).to_le_bytes());
+        raw.extend_from_slice(&(exp_off as i32).to_le_bytes());
+        raw.extend_from_slice(&(bundle_off as i32).to_le_bytes());
+        raw.extend_from_slice(&(header_size as i32).to_le_bytes()); // GraphDataOffset (UE 5.2 44B summary)
+        raw.extend_from_slice(&pkg_names);
+        raw.extend_from_slice(&bdm);
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&(exp.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..4 {
+            raw.extend_from_slice(&PackageObjectIndex::NULL.0.to_le_bytes());
+        }
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 4]);
+        raw.extend_from_slice(&exp);
+
+        let hdr = ZenPackageHeader::parse(&raw).unwrap();
+        assert_eq!(hdr.bulk_data_map.len(), 2);
+        let cx = PropContext::ue5(&hdr, None, None);
+        let tex = read_texture(&raw, 0, &cx, 0, None).unwrap();
+        assert_eq!((tex.width, tex.height), (8, 8));
+        assert_eq!(tex.mips.len(), 2);
+        assert_eq!(tex.mips[0].bytes, mip0);
+        assert_eq!(tex.mips[1].bytes, mip1);
     }
 }

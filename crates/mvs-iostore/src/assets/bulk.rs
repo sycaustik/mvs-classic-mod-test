@@ -10,6 +10,7 @@ use crate::{IoStoreError, Result};
 /// `EBulkDataFlags` bits used by UE5 IoStore cooked bulk data.
 pub mod bulk_flags {
     pub const PAYLOAD_AT_END_OF_FILE: u32 = 0x0000_0001;
+    pub const UNUSED: u32 = 0x0000_0020;
     pub const FORCE_INLINE_PAYLOAD: u32 = 0x0000_0040;
     pub const PAYLOAD_IN_SEPARATE_FILE: u32 = 0x0000_0100;
     pub const OPTIONAL_PAYLOAD: u32 = 0x0000_0800;
@@ -85,33 +86,66 @@ pub enum BulkPlace {
     /// Stored directly inside the export stream (bytes already copied out).
     Inline(Vec<u8>),
     /// Stored in an IoStore chunk (`BulkData`, `OptionalBulkData`, or `MemoryMappedBulkData`) at `offset..offset+size`.
-    Chunk { chunk_type: ChunkType, offset: u64, size: usize },
+    Chunk { chunk_type: ChunkType, cooked_index: u16, offset: u64, size: usize, duplicate_offset: Option<u64> },
     /// Stored at the end of the owning `.uasset` Zen package chunk (`PAYLOAD_AT_END_OF_FILE` without separate file).
     EndOfPackage { offset_in_file: i64, size: usize },
     /// Empty / zero-byte payload.
     Empty,
 }
 
-/// Reads a UE5 `FBulkData` header and any inline payload bytes from `r`.
-pub(crate) fn read_bulk_data(r: &mut Reader<'_>) -> Result<(BulkDataHeader, BulkPlace)> {
-    let flags = r.u32()?;
-    let (element_count, size_on_disk) = if (flags & bulk_flags::SIZE_64_BIT) != 0 {
-        (r.i64()?, r.i64()?)
-    } else {
-        (i64::from(r.i32()?), i64::from(r.i32()?))
-    };
-    let offset_in_file = r.i64()?;
-    if (flags & bulk_flags::DUPLICATE_NON_OPTIONAL_PAYLOAD) != 0 {
-        // Duplicate flags, size, offset in UE5 non-optional fallback header.
-        let dup_flags = r.u32()?;
-        let _dup_size = if (dup_flags & bulk_flags::SIZE_64_BIT) != 0 { r.i64()? } else { i64::from(r.i32()?) };
-        let _dup_off = r.i64()?;
+/// Reads a UE5 `FBulkData` header (either a UE 5.2+ 4-byte `BulkDataMap` index or a legacy inline header) and any
+/// inline payload bytes from `r`.
+pub(crate) fn read_bulk_data(
+    r: &mut Reader<'_>,
+    pkg_hdr: Option<&ZenPackageHeader>,
+) -> Result<(BulkDataHeader, BulkPlace)> {
+    let mut from_map = None;
+    if let Some(map) = pkg_hdr.map(|h| h.bulk_data_map.as_slice()).filter(|m| !m.is_empty()) {
+        let idx = r.i32()?;
+        if let Ok(ui) = usize::try_from(idx)
+            && let Some(&entry) = map.get(ui)
+        {
+            let dup = ((entry.flags & bulk_flags::DUPLICATE_NON_OPTIONAL_PAYLOAD) != 0
+                && entry.duplicate_serial_offset != u64::MAX)
+                .then_some(entry.duplicate_serial_offset);
+            from_map = Some((
+                entry.flags,
+                entry.serial_size as i64,
+                entry.serial_size as i64,
+                entry.serial_offset as i64,
+                u16::from(entry.cooked_index),
+                dup,
+            ));
+        } else {
+            r.pos -= 4;
+        }
     }
+
+    let (flags, element_count, size_on_disk, offset_in_file, cooked_index, duplicate_offset) =
+        if let Some(meta) = from_map {
+            meta
+        } else {
+            let flags = r.u32()?;
+            let (element_count, size_on_disk) = if (flags & bulk_flags::SIZE_64_BIT) != 0 {
+                (r.i64()?, r.i64()?)
+            } else {
+                (i64::from(r.i32()?), i64::from(r.i32()?))
+            };
+            let offset_in_file = r.i64()?;
+            let mut duplicate_offset = None;
+            if (flags & bulk_flags::DUPLICATE_NON_OPTIONAL_PAYLOAD) != 0 {
+                let dup_flags = r.u32()?;
+                let _dup_size = if (dup_flags & bulk_flags::SIZE_64_BIT) != 0 { r.i64()? } else { i64::from(r.i32()?) };
+                let dup_off = r.i64()?;
+                duplicate_offset = u64::try_from(dup_off).ok();
+            }
+            (flags, element_count, size_on_disk, offset_in_file, 0u16, duplicate_offset)
+        };
 
     let hdr = BulkDataHeader { flags, element_count, size_on_disk, offset_in_file };
     let size = usize::try_from(size_on_disk)
         .map_err(|_| IoStoreError::Format(format!("negative FBulkData size_on_disk {size_on_disk}")))?;
-    if size == 0 {
+    if size == 0 || (flags & bulk_flags::UNUSED) != 0 {
         return Ok((hdr, BulkPlace::Empty));
     }
 
@@ -121,15 +155,21 @@ pub(crate) fn read_bulk_data(r: &mut Reader<'_>) -> Result<(BulkDataHeader, Bulk
     } else if (flags & bulk_flags::OPTIONAL_PAYLOAD) != 0 {
         let offset = u64::try_from(offset_in_file)
             .map_err(|_| IoStoreError::Format(format!("negative OptionalBulkData offset {offset_in_file}")))?;
-        BulkPlace::Chunk { chunk_type: ChunkType::OptionalBulkData, offset, size }
+        BulkPlace::Chunk { chunk_type: ChunkType::OptionalBulkData, cooked_index, offset, size, duplicate_offset }
     } else if (flags & bulk_flags::MEMORY_MAPPED_PAYLOAD) != 0 {
         let offset = u64::try_from(offset_in_file)
             .map_err(|_| IoStoreError::Format(format!("negative MemoryMappedBulkData offset {offset_in_file}")))?;
-        BulkPlace::Chunk { chunk_type: ChunkType::MemoryMappedBulkData, offset, size }
+        BulkPlace::Chunk {
+            chunk_type: ChunkType::MemoryMappedBulkData,
+            cooked_index,
+            offset,
+            size,
+            duplicate_offset: None,
+        }
     } else if (flags & bulk_flags::PAYLOAD_IN_SEPARATE_FILE) != 0 {
         let offset = u64::try_from(offset_in_file)
             .map_err(|_| IoStoreError::Format(format!("negative BulkData offset {offset_in_file}")))?;
-        BulkPlace::Chunk { chunk_type: ChunkType::BulkData, offset, size }
+        BulkPlace::Chunk { chunk_type: ChunkType::BulkData, cooked_index, offset, size, duplicate_offset: None }
     } else if (flags & bulk_flags::PAYLOAD_AT_END_OF_FILE) == 0 {
         // Legacy inline fallback (neither separate file nor end-of-file).
         let bytes = r.take(size)?.to_vec();
@@ -170,26 +210,48 @@ pub fn resolve_bulk_bytes_in_pkg(
             let offset = u64::try_from(*offset_in_file)
                 .map_err(|_| IoStoreError::Format(format!("negative trailing bulk offset {offset_in_file}")))?;
             resolve_bulk_bytes_in_pkg(
-                &BulkPlace::Chunk { chunk_type: ChunkType::BulkData, offset, size: *size },
+                &BulkPlace::Chunk {
+                    chunk_type: ChunkType::BulkData,
+                    cooked_index: 0,
+                    offset,
+                    size: *size,
+                    duplicate_offset: None,
+                },
                 package_id,
                 set,
                 None,
             )
         }
-        BulkPlace::Chunk { chunk_type, offset, size } => {
+        BulkPlace::Chunk { chunk_type, cooked_index, offset, size, duplicate_offset } => {
             let set = set.ok_or_else(|| {
                 IoStoreError::NotFound(format!("external {chunk_type:?} bulk chunk requires an open IoStoreSet"))
             })?;
-            let cid = ChunkId::new(package_id, 0, *chunk_type);
-            let raw = set.read_chunk(cid)?.ok_or_else(|| {
-                IoStoreError::NotFound(format!("IoStore chunk {chunk_type:?} for package {package_id:#018x}"))
-            })?;
-            let start = *offset as usize;
+            let (raw, use_offset, actual_type) =
+                if let Some(raw) = set.read_chunk(ChunkId::new(package_id, *cooked_index, *chunk_type))? {
+                    (raw, *offset, *chunk_type)
+                } else if *chunk_type == ChunkType::OptionalBulkData
+                    && let Some(dup_off) = *duplicate_offset
+                    && let Some(raw) = set.read_chunk(ChunkId::new(package_id, *cooked_index, ChunkType::BulkData))?
+                {
+                    (raw, dup_off, ChunkType::BulkData)
+                } else if *chunk_type == ChunkType::MemoryMappedBulkData
+                    && let Some(raw) = set.read_chunk(ChunkId::new(package_id, *cooked_index, ChunkType::BulkData))?
+                {
+                    (raw, *offset, ChunkType::BulkData)
+                } else {
+                    return Err(IoStoreError::NotFound(format!(
+                        "IoStore chunk {chunk_type:?} (idx {cooked_index}) for package {package_id:#018x}"
+                    )));
+                };
+            if raw.len() == *size {
+                return Ok(raw);
+            }
+            let start = use_offset as usize;
             let end =
                 start.checked_add(*size).ok_or_else(|| IoStoreError::Format("bulk chunk slice overflow".into()))?;
             raw.get(start..end).map(|s| s.to_vec()).ok_or_else(|| {
                 IoStoreError::Format(format!(
-                    "{chunk_type:?} chunk slice {start}..{end} out of bounds (chunk len {})",
+                    "{actual_type:?} chunk slice {start}..{end} out of bounds (chunk len {})",
                     raw.len()
                 ))
             })

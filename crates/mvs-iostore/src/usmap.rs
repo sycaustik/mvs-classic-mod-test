@@ -204,8 +204,9 @@ impl Usmap {
         Ok(Self { version, enums, structs, struct_lower })
     }
 
-    /// Looks up a struct by name (case-insensitive) and returns the full inherited slot table (root super struct
-    /// first, then subclasses) preserving `None` slots so index `i` matches UE5 `FUnversionedHeader` schema index `i`.
+    /// Looks up a struct by name (case-insensitive) and returns the full inherited slot table (most-derived struct
+    /// first, then super structs) preserving `None` slots so index `i` matches UE5 `FUnversionedHeader` schema index
+    /// `i`.
     pub fn flattened_slots(&self, struct_name: &str) -> Option<Vec<Option<(UsmapProperty, u8)>>> {
         let mut chain = Vec::new();
         let mut cur = self.struct_lower.get(&struct_name.to_ascii_lowercase())?.as_str();
@@ -220,7 +221,6 @@ impl Usmap {
                 None => break,
             }
         }
-        chain.reverse();
         let mut out = Vec::new();
         for st in chain {
             // Each struct contributes `st.prop_count` slots; properties may span `array_size` consecutive indices.
@@ -414,10 +414,10 @@ mod tests {
         assert_eq!(parsed.version, 3);
         let flat = parsed.flattened_properties("characterdata").unwrap();
         assert_eq!(flat.len(), 2);
-        assert_eq!(flat[0].0.name, "Health");
-        assert_eq!(flat[0].0.ty, UsmapPropType::Float);
-        assert_eq!(flat[1].0.name, "Tags");
-        assert_eq!(flat[1].0.ty, UsmapPropType::Array(Box::new(UsmapPropType::Str)));
+        assert_eq!(flat[0].0.name, "Tags");
+        assert_eq!(flat[0].0.ty, UsmapPropType::Array(Box::new(UsmapPropType::Str)));
+        assert_eq!(flat[1].0.name, "Health");
+        assert_eq!(flat[1].0.ty, UsmapPropType::Float);
     }
 
     #[test]

@@ -579,22 +579,28 @@ fn read_struct_value(r: &mut Reader<'_>, struct_name: &str, cx: &PropContext<'_>
             m.insert("IsValid".into(), UeValue::Bool(valid));
             Ok(UeValue::Struct(m))
         }
-        "IntPoint" | "Int32Point" => {
+        "IntPoint" | "Int32Point" | "IntVector2" | "Int32Vector2" => {
             let mut m = IndexMap::new();
             m.insert("X".into(), UeValue::Int(i64::from(r.i32()?)));
             m.insert("Y".into(), UeValue::Int(i64::from(r.i32()?)));
             Ok(UeValue::Struct(m))
         }
-        "UintPoint" | "Uint32Point" => {
+        "UintPoint" | "Uint32Point" | "UintVector2" | "Uint32Vector2" => {
             let mut m = IndexMap::new();
             m.insert("X".into(), UeValue::UInt(u64::from(r.u32()?)));
             m.insert("Y".into(), UeValue::UInt(u64::from(r.u32()?)));
             Ok(UeValue::Struct(m))
         }
-        "Int64Point" => {
+        "Int64Point" | "Int64Vector2" => {
             let mut m = IndexMap::new();
             m.insert("X".into(), UeValue::Int(r.i64()?));
             m.insert("Y".into(), UeValue::Int(r.i64()?));
+            Ok(UeValue::Struct(m))
+        }
+        "UInt64Point" | "UInt64Vector2" => {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), UeValue::UInt(r.u64()?));
+            m.insert("Y".into(), UeValue::UInt(r.u64()?));
             Ok(UeValue::Struct(m))
         }
         "IntVector" | "Int32Vector" => {
@@ -611,6 +617,20 @@ fn read_struct_value(r: &mut Reader<'_>, struct_name: &str, cx: &PropContext<'_>
             m.insert("Z".into(), UeValue::UInt(u64::from(r.u32()?)));
             Ok(UeValue::Struct(m))
         }
+        "Int64Vector" => {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), UeValue::Int(r.i64()?));
+            m.insert("Y".into(), UeValue::Int(r.i64()?));
+            m.insert("Z".into(), UeValue::Int(r.i64()?));
+            Ok(UeValue::Struct(m))
+        }
+        "UInt64Vector" => {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), UeValue::UInt(r.u64()?));
+            m.insert("Y".into(), UeValue::UInt(r.u64()?));
+            m.insert("Z".into(), UeValue::UInt(r.u64()?));
+            Ok(UeValue::Struct(m))
+        }
         "IntVector4" | "Int32Vector4" => {
             let mut m = IndexMap::new();
             m.insert("X".into(), UeValue::Int(i64::from(r.i32()?)));
@@ -625,6 +645,31 @@ fn read_struct_value(r: &mut Reader<'_>, struct_name: &str, cx: &PropContext<'_>
             m.insert("Y".into(), UeValue::UInt(u64::from(r.u32()?)));
             m.insert("Z".into(), UeValue::UInt(u64::from(r.u32()?)));
             m.insert("W".into(), UeValue::UInt(u64::from(r.u32()?)));
+            Ok(UeValue::Struct(m))
+        }
+        "Int64Vector4" => {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), UeValue::Int(r.i64()?));
+            m.insert("Y".into(), UeValue::Int(r.i64()?));
+            m.insert("Z".into(), UeValue::Int(r.i64()?));
+            m.insert("W".into(), UeValue::Int(r.i64()?));
+            Ok(UeValue::Struct(m))
+        }
+        "UInt64Vector4" => {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), UeValue::UInt(r.u64()?));
+            m.insert("Y".into(), UeValue::UInt(r.u64()?));
+            m.insert("Z".into(), UeValue::UInt(r.u64()?));
+            m.insert("W".into(), UeValue::UInt(r.u64()?));
+            Ok(UeValue::Struct(m))
+        }
+        "Sphere" | "Sphere3f" | "Sphere3d" => {
+            let dbl = struct_name == "Sphere3d" || (d && struct_name == "Sphere");
+            let center = read_struct_value(r, if dbl { "Vector3d" } else { "Vector3f" }, cx, depth + 1)?;
+            let w = read_scalar(r, dbl)?;
+            let mut m = IndexMap::new();
+            m.insert("Center".into(), center);
+            m.insert("W".into(), w);
             Ok(UeValue::Struct(m))
         }
         "TwoVectors" => {
@@ -657,7 +702,6 @@ fn read_struct_value(r: &mut Reader<'_>, struct_name: &str, cx: &PropContext<'_>
             let asset = read_fname(r, cx)?;
             Ok(UeValue::SoftObject { package: pkg, asset, sub_path: String::new() })
         }
-        "GameplayTag" => Ok(UeValue::Name(read_fname(r, cx)?)),
         "GameplayTagContainer" => {
             let count = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative tag count".into()))?;
             if count.checked_mul(8).is_none_or(|n| n > r.remaining()) {
@@ -672,41 +716,146 @@ fn read_struct_value(r: &mut Reader<'_>, struct_name: &str, cx: &PropContext<'_>
             }
             Ok(UeValue::Array(tags))
         }
-        "SoftObjectPath" | "SoftClassPath" => read_soft_object_path(r, cx),
+        "SoftObjectPath" | "SoftClassPath" | "StringAssetReference" | "StringClassReference" => {
+            read_soft_object_path(r, cx)
+        }
+        "MaterialOverrideNanite" => {
+            // UE 5.0–5.3 (< NaniteMaterialOverrideUsesEditorOnly): FSoftObjectPath, bEnableOverride (u32), FPackageIndex.
+            let mat_ref = read_soft_object_path(r, cx)?;
+            let enabled = r.bool_u32()?;
+            let mat_obj = read_fpackage_index(r, cx)?;
+            let mut m = IndexMap::new();
+            m.insert("OverrideMaterialRef".into(), mat_ref);
+            m.insert("bEnableOverride".into(), UeValue::Bool(enabled));
+            m.insert("OverrideMaterial".into(), UeValue::Object(mat_obj));
+            Ok(UeValue::Struct(m))
+        }
         "PerPlatformFloat" => {
-            let cooked = r.bool_u8()?;
+            let cooked = r.bool_u32()?;
             let val = r.f32()?;
+            if !cooked {
+                let n =
+                    usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative PerPlatform count".into()))?;
+                if n.checked_mul(12).is_none_or(|b| b > r.remaining()) {
+                    return Err(IoStoreError::Format("PerPlatformFloat map out of bounds".into()));
+                }
+                for _ in 0..n {
+                    let _ = read_fname(r, cx)?;
+                    let _ = r.f32()?;
+                }
+            }
             let mut m = IndexMap::new();
             m.insert("bCooked".into(), UeValue::Bool(cooked));
             m.insert("Default".into(), UeValue::Float(val));
             Ok(UeValue::Struct(m))
         }
         "PerPlatformInt" => {
-            let cooked = r.bool_u8()?;
+            let cooked = r.bool_u32()?;
             let val = r.i32()?;
+            if !cooked {
+                let n =
+                    usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative PerPlatform count".into()))?;
+                if n.checked_mul(12).is_none_or(|b| b > r.remaining()) {
+                    return Err(IoStoreError::Format("PerPlatformInt map out of bounds".into()));
+                }
+                for _ in 0..n {
+                    let _ = read_fname(r, cx)?;
+                    let _ = r.i32()?;
+                }
+            }
             let mut m = IndexMap::new();
             m.insert("bCooked".into(), UeValue::Bool(cooked));
             m.insert("Default".into(), UeValue::Int(i64::from(val)));
             Ok(UeValue::Struct(m))
         }
         "PerPlatformBool" => {
-            let cooked = r.bool_u8()?;
-            let val = r.bool_u8()?;
+            let cooked = r.bool_u32()?;
+            let val = r.bool_u32()?;
+            if !cooked {
+                let n =
+                    usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative PerPlatform count".into()))?;
+                if n.checked_mul(12).is_none_or(|b| b > r.remaining()) {
+                    return Err(IoStoreError::Format("PerPlatformBool map out of bounds".into()));
+                }
+                for _ in 0..n {
+                    let _ = read_fname(r, cx)?;
+                    let _ = r.bool_u32()?;
+                }
+            }
             let mut m = IndexMap::new();
             m.insert("bCooked".into(), UeValue::Bool(cooked));
             m.insert("Default".into(), UeValue::Bool(val));
             Ok(UeValue::Struct(m))
         }
         "PerPlatformFrameRate" => {
-            let cooked = r.bool_u8()?;
+            let cooked = r.bool_u32()?;
             let num = r.i32()?;
             let den = r.i32()?;
+            if !cooked {
+                let n =
+                    usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative PerPlatform count".into()))?;
+                if n.checked_mul(16).is_none_or(|b| b > r.remaining()) {
+                    return Err(IoStoreError::Format("PerPlatformFrameRate map out of bounds".into()));
+                }
+                for _ in 0..n {
+                    let _ = read_fname(r, cx)?;
+                    let _ = r.i32()?;
+                    let _ = r.i32()?;
+                }
+            }
             let mut fr = IndexMap::new();
             fr.insert("Numerator".into(), UeValue::Int(i64::from(num)));
             fr.insert("Denominator".into(), UeValue::Int(i64::from(den)));
             let mut m = IndexMap::new();
             m.insert("bCooked".into(), UeValue::Bool(cooked));
             m.insert("Default".into(), UeValue::Struct(fr));
+            Ok(UeValue::Struct(m))
+        }
+        "PerPlatformFString" => {
+            let cooked = r.bool_u32()?;
+            let val = r.fstring()?;
+            if !cooked {
+                let n =
+                    usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative PerPlatform count".into()))?;
+                if n.checked_mul(12).is_none_or(|b| b > r.remaining()) {
+                    return Err(IoStoreError::Format("PerPlatformFString map out of bounds".into()));
+                }
+                for _ in 0..n {
+                    let _ = read_fname(r, cx)?;
+                    let _ = r.fstring()?;
+                }
+            }
+            let mut m = IndexMap::new();
+            m.insert("bCooked".into(), UeValue::Bool(cooked));
+            m.insert("Default".into(), UeValue::Str(val));
+            Ok(UeValue::Struct(m))
+        }
+        "PerQualityLevelInt" => {
+            let cooked = r.bool_u32()?;
+            let val = r.i32()?;
+            let n = usize::try_from(r.i32()?)
+                .map_err(|_| IoStoreError::Format("negative PerQualityLevelInt count".into()))?;
+            if n.checked_mul(8).is_none_or(|b| b > r.remaining()) {
+                return Err(IoStoreError::Format("PerQualityLevelInt map out of bounds".into()));
+            }
+            r.skip(n * 8)?;
+            let mut m = IndexMap::new();
+            m.insert("bCooked".into(), UeValue::Bool(cooked));
+            m.insert("Default".into(), UeValue::Int(i64::from(val)));
+            Ok(UeValue::Struct(m))
+        }
+        "PerQualityLevelFloat" => {
+            let cooked = r.bool_u32()?;
+            let val = r.f32()?;
+            let n = usize::try_from(r.i32()?)
+                .map_err(|_| IoStoreError::Format("negative PerQualityLevelFloat count".into()))?;
+            if n.checked_mul(8).is_none_or(|b| b > r.remaining()) {
+                return Err(IoStoreError::Format("PerQualityLevelFloat map out of bounds".into()));
+            }
+            r.skip(n * 8)?;
+            let mut m = IndexMap::new();
+            m.insert("bCooked".into(), UeValue::Bool(cooked));
+            m.insert("Default".into(), UeValue::Float(val));
             Ok(UeValue::Struct(m))
         }
         "SkeletalMeshSamplingLODBuiltData" => {
@@ -1131,6 +1280,7 @@ mod tests {
     use super::*;
     use crate::global::PackageObjectIndex;
     use crate::global::test_util::encode_name_batch;
+    use crate::usmap::{UsmapProperty, UsmapStruct};
     use crate::zen::PKG_UNVERSIONED_PROPERTIES;
 
     fn build_test_usmap() -> Usmap {
@@ -1364,5 +1514,96 @@ mod tests {
             t0.get("TextureValue").and_then(UeValue::as_object_path).as_deref(),
             Some("/Game/Characters/Marceline/T_Marceline_D.T_Marceline_D")
         );
+    }
+
+    #[test]
+    fn decodes_ue52_per_platform_and_nanite_override_structs() {
+        let mut structs = IndexMap::new();
+        structs.insert(
+            "BaseMesh".into(),
+            UsmapStruct {
+                name: "BaseMesh".into(),
+                super_struct: None,
+                prop_count: 1,
+                properties: vec![UsmapProperty {
+                    schema_idx: 0,
+                    array_size: 1,
+                    name: "NaniteOverride".into(),
+                    ty: UsmapPropType::Struct("MaterialOverrideNanite".into()),
+                }],
+            },
+        );
+        structs.insert(
+            "DerivedMesh".into(),
+            UsmapStruct {
+                name: "DerivedMesh".into(),
+                super_struct: Some("BaseMesh".into()),
+                prop_count: 1,
+                properties: vec![UsmapProperty {
+                    schema_idx: 0,
+                    array_size: 1,
+                    name: "ScreenSize".into(),
+                    ty: UsmapPropType::Struct("PerPlatformFloat".into()),
+                }],
+            },
+        );
+        let usmap = Usmap::from_parts(IndexMap::new(), structs);
+
+        let pkg_names = encode_name_batch(&["/Game/Test/M", "M", "/Game/Mat/M_Nanite", "M_Nanite"]);
+        let imp_off = 44 + pkg_names.len();
+        let exp_off = imp_off;
+        let bundle_off = exp_off + 72;
+
+        let mut exp = Vec::new();
+        // Derived-first slots: slot 0 = ScreenSize (DerivedMesh), slot 1 = NaniteOverride (BaseMesh).
+        let frag: u16 = 0x100 | (2 << 9);
+        exp.extend_from_slice(&frag.to_le_bytes());
+        // PerPlatformFloat: bCooked = 1u32 (4 bytes!), Default = 0.75f32
+        exp.extend_from_slice(&1u32.to_le_bytes());
+        exp.extend_from_slice(&0.75f32.to_le_bytes());
+        // MaterialOverrideNanite: SoftObjectPath (pkg=2, asset=3, sub=""), bEnableOverride=1u32, OverrideMaterial=0
+        exp.extend_from_slice(&2u32.to_le_bytes());
+        exp.extend_from_slice(&0u32.to_le_bytes());
+        exp.extend_from_slice(&3u32.to_le_bytes());
+        exp.extend_from_slice(&0u32.to_le_bytes());
+        exp.extend_from_slice(&0i32.to_le_bytes()); // empty sub_path FString
+        exp.extend_from_slice(&1u32.to_le_bytes()); // bEnableOverride = true
+        exp.extend_from_slice(&0i32.to_le_bytes()); // OverrideMaterial = None
+        // bHasGuid = 0
+        exp.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&(bundle_off as u32).to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&PKG_UNVERSIONED_PROPERTIES.to_le_bytes());
+        raw.extend_from_slice(&(bundle_off as u32).to_le_bytes());
+        for off in [imp_off, imp_off, exp_off, bundle_off, bundle_off] {
+            raw.extend_from_slice(&(off as i32).to_le_bytes());
+        }
+        raw.extend_from_slice(&pkg_names);
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&(exp.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..4 {
+            raw.extend_from_slice(&PackageObjectIndex::NULL.0.to_le_bytes());
+        }
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 4]);
+        raw.extend_from_slice(&exp);
+
+        let hdr = ZenPackageHeader::parse(&raw).unwrap();
+        let cx = PropContext::ue5(&hdr, None, Some(&usmap));
+        let slice = hdr.export_data_slice(&raw, 0).unwrap();
+        let obj = read_object_properties(slice, "DerivedMesh", 0, &cx).unwrap();
+        assert_eq!(obj.tail_offset, exp.len());
+        let ss = obj.props.get("ScreenSize").and_then(UeValue::as_struct).unwrap();
+        assert_eq!(ss.get("bCooked"), Some(&UeValue::Bool(true)));
+        assert_eq!(ss.get("Default"), Some(&UeValue::Float(0.75)));
+        let nan = obj.props.get("NaniteOverride").and_then(UeValue::as_struct).unwrap();
+        assert_eq!(nan.get("bEnableOverride"), Some(&UeValue::Bool(true)));
     }
 }

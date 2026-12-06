@@ -34,6 +34,16 @@ pub const PKG_UNVERSIONED_PROPERTIES: u32 = 0x0000_2000;
 /// `EObjectFlags::RF_ClassDefaultObject`.
 pub const RF_CLASS_DEFAULT_OBJECT: u32 = 0x0000_0010;
 
+/// 32-byte `FBulkDataMapEntry` stored between `NameBatch` and `ImportedPublicExportHashes` in UE 5.2+ Zen packages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BulkDataMapEntry {
+    pub serial_offset: u64,
+    pub duplicate_serial_offset: u64,
+    pub serial_size: u64,
+    pub flags: u32,
+    pub cooked_index: u8,
+}
+
 /// Parsed UE5 Zen Package header.
 #[derive(Clone, Debug)]
 pub struct ZenPackageHeader {
@@ -44,6 +54,8 @@ pub struct ZenPackageHeader {
     pub package_flags: u32,
     pub cooked_header_size: u32,
     pub names: NameBatch,
+    /// UE 5.2+ `BulkDataMap` (`DATA_RESOURCES`), indexed by 4-byte `dataIndex` inside cooked `FBulkData` headers.
+    pub bulk_data_map: Vec<BulkDataMapEntry>,
     pub imported_public_export_hashes: Vec<u64>,
     pub imports: Vec<PackageObjectIndex>,
     pub exports: Vec<ExportMapEntry>,
@@ -122,19 +134,24 @@ impl ZenPackageHeader {
         }
 
         // Package NameBatch starts immediately after summary (+ optional versioning info).
-        let mut nr = Reader::new(data);
-        nr.pos = pos;
-        let names = NameBatch::read(&mut nr).or_else(|e| {
-            // Fallback: try the other summary size in case offsets happened to satisfy both checks.
-            if b_has_versioning == 0 {
-                let alt = if after_summary == SUMMARY_UE53_SIZE { SUMMARY_UE50_SIZE } else { SUMMARY_UE53_SIZE };
-                let mut ar = Reader::new(data);
-                ar.pos = alt;
-                NameBatch::read(&mut ar).map_err(|_| e)
-            } else {
-                Err(e)
+        let (names, after_names_pos) = {
+            let mut nr = Reader::new(data);
+            nr.pos = pos;
+            match NameBatch::read(&mut nr) {
+                Ok(n) => (n, nr.pos),
+                Err(e) if b_has_versioning == 0 => {
+                    // Fallback: try the other summary size in case offsets happened to satisfy both checks.
+                    let alt = if after_summary == SUMMARY_UE53_SIZE { SUMMARY_UE50_SIZE } else { SUMMARY_UE53_SIZE };
+                    let mut ar = Reader::new(data);
+                    ar.pos = alt;
+                    match NameBatch::read(&mut ar) {
+                        Ok(n) => (n, ar.pos),
+                        Err(_) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
             }
-        })?;
+        };
 
         // ImportedPublicExportHashes sit between imported_public_export_hashes_offset and import_map_offset.
         let hash_start = usize::try_from(imported_public_export_hashes_offset).map_err(|_| {
@@ -157,6 +174,15 @@ impl ZenPackageHeader {
                 data.len()
             )));
         }
+
+        // UE 5.2+ BulkDataMap (`EUnrealEngineObjectUE5Version::DATA_RESOURCES`) sits between the end of NameBatch and
+        // ImportedPublicExportHashesOffset: `[u64 byte_size][32B FBulkDataMapEntry...]` (with an optional UE 5.4+
+        // `[u64 pad_size][pad bytes]` prefix).
+        let bulk_data_map = if after_names_pos < hash_start {
+            parse_bulk_data_map(&data[after_names_pos..hash_start])
+        } else {
+            Vec::new()
+        };
 
         let mut hr = Reader::new(&data[hash_start..imp_start]);
         let hash_count = (imp_start - hash_start) / 8;
@@ -258,6 +284,7 @@ impl ZenPackageHeader {
             package_flags,
             cooked_header_size,
             names,
+            bulk_data_map,
             imported_public_export_hashes,
             imports,
             exports,
@@ -437,6 +464,43 @@ impl ZenPackageHeader {
             }
         }
     }
+}
+
+/// Parses UE 5.2+ `BulkDataMap` (`[u64 byte_size][32B FBulkDataMapEntry...]`, or UE 5.4+ `[u64 pad][pad][byte_size][entries]`)
+/// between the end of `NameBatch` and `ImportedPublicExportHashesOffset`.
+fn parse_bulk_data_map(slice: &[u8]) -> Vec<BulkDataMapEntry> {
+    const ENTRY_SIZE: usize = 32;
+    let parse_entries = |bytes: &[u8]| -> Vec<BulkDataMapEntry> {
+        let count = bytes.len() / ENTRY_SIZE;
+        let mut out = Vec::with_capacity(count);
+        for chunk in bytes.as_chunks::<ENTRY_SIZE>().0 {
+            let serial_offset = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            let duplicate_serial_offset = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            let serial_size = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+            let flags = u32::from_le_bytes(chunk[24..28].try_into().unwrap());
+            let cooked_index = chunk[28];
+            out.push(BulkDataMapEntry { serial_offset, duplicate_serial_offset, serial_size, flags, cooked_index });
+        }
+        out
+    };
+    if slice.len() < 8 {
+        return Vec::new();
+    }
+    let first = u64::from_le_bytes(slice[0..8].try_into().unwrap()) as usize;
+    if first.is_multiple_of(ENTRY_SIZE) && 8usize.checked_add(first) == Some(slice.len()) {
+        return parse_entries(&slice[8..]);
+    }
+    if let Some(after_pad) = 8usize.checked_add(first)
+        && after_pad + 8 <= slice.len()
+    {
+        let map_bytes = u64::from_le_bytes(slice[after_pad..after_pad + 8].try_into().unwrap()) as usize;
+        if map_bytes.is_multiple_of(ENTRY_SIZE)
+            && after_pad.checked_add(8).and_then(|o| o.checked_add(map_bytes)) == Some(slice.len())
+        {
+            return parse_entries(&slice[after_pad + 8..]);
+        }
+    }
+    Vec::new()
 }
 
 /// Parses UE 5.0–5.2 `GraphData` (`ReferencedPackagesCount` + `(FPackageId, TArray<FArc>)` pairs) when it occupies
