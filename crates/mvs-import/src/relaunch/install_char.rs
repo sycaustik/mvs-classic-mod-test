@@ -506,10 +506,9 @@ pub fn install_relaunch_character(
         .map_err(|e| format!("read donor gamedata Char/{donor_char}: {e}"))?;
     let mut char_data: CharData =
         mvs_data::decode(&donor_bytes).map_err(|e| format!("decode donor CharData {donor_char}: {e}"))?;
-    patch_char_data(
+    let move_bindings = patch_char_data(
         &mut char_data,
         &char_key,
-        donor_char,
         &default_body_mesh,
         &skins,
         primary_skeleton.as_ref(),
@@ -629,17 +628,39 @@ pub fn install_relaunch_character(
     }
     let _ = writeln!(
         log,
-        "\n--- MOVESET DIAGNOSTICS (montages={}, branch_groups={}, fad_probes={}) ---",
+        "\n--- MOVE BINDINGS ({} bound, montages={}, branch_groups={}) ---",
+        move_bindings.len(),
         decoded_montages.len(),
-        branch_groups.len(),
-        fad_probes.len()
+        branch_groups.len()
     );
+    for b in move_bindings.iter().take(30) {
+        let _ = writeln!(log, "  {b}");
+    }
     for bg in branch_groups.iter().take(12) {
         let _ = writeln!(log, "  BG {}: {}", bg.asset_name, bg.summary);
     }
-    for m in decoded_montages.iter().take(30) {
+    let specials: Vec<&DecodedMontage> =
+        decoded_montages.iter().filter(|m| m.asset_name.to_ascii_lowercase().contains("special")).collect();
+    let _ = writeln!(log, "\n--- SPECIAL MONTAGES ({}) ---", specials.len());
+    for m in specials.iter().take(30) {
         let segs: Vec<&str> = m.segments.iter().map(|s| s.anim.as_str()).collect();
         let _ = writeln!(log, "  MTG {} (len={:.3}s): {:?}", m.asset_name, m.length, segs);
+    }
+    if let Some(usmap) = mount.usmap.as_ref() {
+        let _ = writeln!(log, "\n--- FAD USMAP SCHEMAS ---");
+        for sname in [
+            "PfgFixedAnimDataAsset",
+            "PfgSlotSet",
+            "PFGBoneLocations",
+            "PfgFixedSocketTransform",
+            "PfgFixedTransform",
+            "PfgFixedTransform2D",
+        ] {
+            if let Some(st) = usmap.structs.get(sname) {
+                let props: Vec<String> = st.properties.iter().map(|p| format!("{}:{:?}", p.name, p.ty)).collect();
+                let _ = writeln!(log, "  {sname} (super={:?}): {}", st.super_struct, props.join(", "));
+            }
+        }
     }
     for f in &fad_probes {
         let _ = writeln!(log, "  FAD {f}");
@@ -916,24 +937,229 @@ fn is_visible_submesh(key: &str, mesh_path: &str, mesh_meta: &IndexMap<String, U
     mesh_meta.get(mesh_path).is_some_and(|m| m.ref_skeleton.bones.len() > 100 && !m.lods.is_empty())
 }
 
+#[derive(Clone, Debug, Default)]
+struct MoveSlot {
+    is_air: bool,
+    button: String,
+    direction: String,
+    combo_step: u8,
+}
+
+fn is_generic_combat_notify(cls: &str) -> bool {
+    let low = cls.to_ascii_lowercase();
+    if low.contains("shaggy")
+        || low.contains("sandwich")
+        || low.contains("rage")
+        || low.contains("ultrainstinct")
+        || low.contains("spawnactor")
+        || low.contains("addbuff")
+        || low.contains("removebuff")
+        || low.contains("particle")
+        || low.contains("vfx")
+        || low.contains("camera")
+        || low.starts_with("ak_")
+    {
+        return false;
+    }
+    low.contains("hitframe")
+        || low.contains("branch")
+        || low.contains("movecommand")
+        || low.contains("charge")
+        || low.contains("clearhit")
+        || low.contains("rotation")
+        || low.contains("movement")
+        || low.contains("gravity")
+        || low.contains("input")
+        || low.contains("playmontagenotify")
+        || low.contains("evade")
+        || low.contains("invincib")
+        || low.contains("armor")
+        || low.contains("cancel")
+        || low.contains("friction")
+        || low.contains("velocity")
+        || low.contains("stop")
+}
+
+fn collect_branch_move_slots(cd: &CharData) -> IndexMap<String, MoveSlot> {
+    let mut slots: IndexMap<String, MoveSlot> = IndexMap::new();
+    for (bg_name, bg) in &cd.fighter.branch_groups {
+        let bg_air = bg_name.to_ascii_lowercase().contains("air");
+        let Some(branches) = &bg.branches else { continue };
+        for br in branches {
+            if br.attack.is_empty() {
+                continue;
+            }
+            let cond_air = br.conditions.iter().flatten().any(|c| c.to_ascii_lowercase().contains("air"));
+            let cond_gnd = br.conditions.iter().flatten().any(|c| c.to_ascii_lowercase().contains("ground"));
+            let is_air = if cond_air && !cond_gnd {
+                true
+            } else if cond_gnd && !cond_air {
+                false
+            } else {
+                bg_air || br.attack.to_ascii_lowercase().contains("air")
+            };
+            slots.entry(br.attack.clone()).or_insert_with(|| MoveSlot {
+                is_air,
+                button: br.button.clone(),
+                direction: br.direction.clone(),
+                combo_step: 1,
+            });
+        }
+    }
+
+    // Propagate combo follow-ups (step 2, step 3) from AnimNotify_BranchWindow_C notifies inside montages.
+    for step in 2..=3u8 {
+        let prev_attacks: Vec<(String, MoveSlot)> =
+            slots.iter().filter(|(_, s)| s.combo_step == step - 1).map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (atk, prev_slot) in prev_attacks {
+            let Some(mtg) = cd.fighter.montages.get(&atk) else { continue };
+            for n in &mtg.notifies {
+                let Some(arr) = n.p.get("Branches").and_then(|v| v.as_arr()) else { continue };
+                for b in arr {
+                    let Some(obj) = b.as_obj() else { continue };
+                    let Some(next_atk) = obj.get("Attack").and_then(|v| v.as_str()) else { continue };
+                    if next_atk.is_empty() || slots.contains_key(next_atk) {
+                        continue;
+                    }
+                    let btn = obj.get("Button").and_then(|v| v.as_str()).unwrap_or(&prev_slot.button);
+                    let dir = obj.get("Direction").and_then(|v| v.as_str()).unwrap_or(&prev_slot.direction);
+                    slots.insert(
+                        next_atk.to_owned(),
+                        MoveSlot {
+                            is_air: prev_slot.is_air,
+                            button: btn.to_owned(),
+                            direction: dir.to_owned(),
+                            combo_step: step,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    slots
+}
+
+fn pick_montage_for_slot<'a>(
+    montages: &'a [DecodedMontage],
+    mname: &str,
+    slot: Option<&MoveSlot>,
+) -> Option<&'a DecodedMontage> {
+    if let Some(sl) = slot {
+        let btn = sl.button.to_ascii_lowercase();
+        let dir = sl.direction.to_ascii_lowercase();
+        let is_attack = btn.contains("attack") || btn.contains("normal");
+        let is_special = btn.contains("special");
+        let is_evade = btn.contains("evade") || btn.contains("dodge");
+        let is_taunt = btn.contains("taunt");
+        let is_up = dir.contains("up");
+        let is_down = dir.contains("down");
+        let is_side = dir.contains("forward") || dir.contains("side") || dir.contains("back");
+        let is_neutral = dir.contains("neutral") || dir.is_empty();
+
+        let find_exact = |needles: &[&str]| -> Option<&'a DecodedMontage> {
+            for needle in needles {
+                if let Some(m) = montages.iter().find(|m| m.asset_name.to_ascii_lowercase().contains(needle)) {
+                    return Some(m);
+                }
+            }
+            None
+        };
+
+        if is_attack && !sl.is_air {
+            if is_side || sl.combo_step >= 2 {
+                let target = match sl.combo_step {
+                    1 => find_exact(&["attack_combo1", "attack_combo_01", "attack_forward", "attack_side"]),
+                    2 => find_exact(&["attack_combo_02", "attack_combo2", "attack_forward"]),
+                    _ => find_exact(&["attack_combo_03", "attack_combo3", "attack_combo_02"]),
+                };
+                if target.is_some() {
+                    return target;
+                }
+            }
+            if is_neutral {
+                if let Some(m) = find_exact(&["attack_neutral", "attack_combo1"]) {
+                    return Some(m);
+                }
+            } else if is_up {
+                if let Some(m) = find_exact(&["attack_up"]) {
+                    return Some(m);
+                }
+            } else if is_down && let Some(m) = find_exact(&["attack_down"]) {
+                return Some(m);
+            }
+        } else if is_attack && sl.is_air {
+            if is_neutral {
+                if let Some(m) = find_exact(&["attack_air_neutral"]) {
+                    return Some(m);
+                }
+            } else if is_side {
+                if let Some(m) = find_exact(&["attack_air_forward", "attack_air_side"]) {
+                    return Some(m);
+                }
+            } else if is_up {
+                if let Some(m) = find_exact(&["attack_air_up"]) {
+                    return Some(m);
+                }
+            } else if is_down && let Some(m) = find_exact(&["attack_air_down"]) {
+                return Some(m);
+            }
+        } else if is_special {
+            let air_pfx = if sl.is_air { "air_" } else { "" };
+            let dir_tok = if is_up {
+                "up"
+            } else if is_down {
+                "down"
+            } else if is_side {
+                "side"
+            } else {
+                "neutral"
+            };
+            let alt_dir = if is_side { "forward" } else { dir_tok };
+            let p1 = format!("special_{air_pfx}{dir_tok}");
+            let p2 = format!("special_{air_pfx}{alt_dir}");
+            let p3 = format!("special_{dir_tok}");
+            let p4 = format!("special_{alt_dir}");
+            if let Some(m) = find_exact(&[p1.as_str(), p2.as_str(), p3.as_str(), p4.as_str(), "special"]) {
+                return Some(m);
+            }
+        } else if is_evade {
+            let pref = if sl.is_air {
+                if is_down {
+                    &["evade_air_down", "evade_air_df", "evade_air_n"][..]
+                } else if is_side {
+                    &["evade_air_f", "evade_air_n"][..]
+                } else {
+                    &["evade_air_n", "evade_air_f"][..]
+                }
+            } else if is_side {
+                &["evade_ground_f", "evade_f", "evade_air_f"][..]
+            } else {
+                &["evade_ground_n", "evade_n", "evade_air_n"][..]
+            };
+            if let Some(m) = find_exact(pref) {
+                return Some(m);
+            }
+        } else if is_taunt && let Some(m) = find_exact(&["taunt_guitar_montage", "taunt_default", "taunt"]) {
+            return Some(m);
+        }
+    }
+    pick_best_montage(montages, mname)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn patch_char_data(
     cd: &mut CharData,
     char_key: &str,
-    donor_char: &str,
     default_body_mesh: &str,
     skins: &[DecodedSkinMeta],
     primary_skeleton: Option<&UeReferenceSkeleton>,
     mesh_meta: &IndexMap<String, UeSkeletalMesh>,
     anim_metas: &[ConvertedAnimMeta],
     decoded_montages: &[DecodedMontage],
-) {
+) -> Vec<String> {
     cd.key = char_key.to_owned();
-    cd.custom = Some(CustomCharMeta {
-        base_hooks: Some(donor_char.to_owned()),
-        base_render: None,
-        source: Some("relaunch".into()),
-    });
+    // Use generic NO_HOOKS instead of Shaggy's custom hooks (no Shaggy rage/sandwich/kick overrides).
+    cd.custom = Some(CustomCharMeta { base_hooks: None, base_render: None, source: Some("relaunch".into()) });
 
     // Rebuild skeleton metadata from the Relaunch character's own skeleton so donor virtual_bones,
     // sockets, and mismatched mirror maps never distort bone poses.
@@ -993,6 +1219,8 @@ fn patch_char_data(
     }
     cd.fighter.paths.meshes.insert(body_name, default_body_mesh.to_owned());
 
+    let anim_len_by_name: IndexMap<&str, f64> = anim_metas.iter().map(|a| (a.asset_name.as_str(), a.length)).collect();
+
     // Remap every animation clip in paths.clips to the Relaunch character's best-matching converted MVA3 sequence
     // so her skeleton never samples the donor's animations.
     if !anim_metas.is_empty() {
@@ -1009,22 +1237,41 @@ fn patch_char_data(
         }
     }
 
-    // Re-bind donor montages' slot segments and durations to the Relaunch character's own AnimMontages
-    // (scaling notify timestamps proportionally so hitboxes & cancels stay synced to her real animations).
+    // Discover exact (Ground/Air, Button, Direction, ComboStep) for every donor montage from branch_groups,
+    // re-bind to Marceline's real UE5 AnimMontage, strip Shaggy-specific notifies, and alias cd.boxes.anims
+    // so mvs-sim's hitbox & hurtbox lookups succeed on every frame!
+    let move_slots = collect_branch_move_slots(cd);
+    let mut binding_log = Vec::new();
+    let fallback_box_anim = cd.boxes.anims.values().next().cloned();
+    let mut new_box_anims: Vec<(String, mvs_data::boxes::BoxAnim)> = Vec::new();
+
     if !decoded_montages.is_empty() {
         let valid_clips: IndexSet<&str> = anim_metas.iter().map(|a| a.asset_name.as_str()).collect();
         for (mname, mtg) in cd.fighter.montages.iter_mut() {
-            let Some(src) = pick_best_montage(decoded_montages, mname) else { continue };
+            let slot_info = move_slots.get(mname);
+            let Some(src) = pick_montage_for_slot(decoded_montages, mname, slot_info) else { continue };
             let usable_segs: Vec<Segment> =
                 src.segments.iter().filter(|s| valid_clips.contains(s.anim.as_str())).cloned().collect();
             if usable_segs.is_empty() {
                 continue;
             }
+            let old_clip = mtg.slots.first().and_then(|s| s.segments.first()).map(|s| s.anim.clone());
+            let old_box =
+                old_clip.as_deref().and_then(|c| cd.boxes.anims.get(c)).or(fallback_box_anim.as_ref()).cloned();
+
             let old_len = mtg.length.max(0.05);
             let new_len = src.length.max(0.1);
             let scale = new_len / old_len;
             mtg.length = new_len;
             mtg.rate_scale = src.rate_scale;
+
+            for seg in &usable_segs {
+                if let Some(mut ba) = old_box.clone() {
+                    ba.length = anim_len_by_name.get(seg.anim.as_str()).copied().unwrap_or(new_len).max(0.1);
+                    new_box_anims.push((seg.anim.clone(), ba));
+                }
+            }
+
             if let Some(slot) = mtg.slots.first_mut() {
                 slot.segments = usable_segs;
             } else {
@@ -1035,7 +1282,6 @@ fn patch_char_data(
                     additive: None,
                 });
             }
-            // Keep first section at 0.0 and clamp any extra sections inside new_len.
             if mtg.sections.is_empty() && !src.sections.is_empty() {
                 mtg.sections.clone_from(&src.sections);
             } else {
@@ -1043,12 +1289,42 @@ fn patch_char_data(
                     sec.t = (sec.t * scale).min((new_len - 0.01).max(0.0));
                 }
             }
+
+            // Strip donor-specific notifies (Shaggy sandwich/rage/VFX/audio) while keeping generic combat notifies.
+            mtg.notifies.retain(|n| is_generic_combat_notify(&n.cls));
             for n in &mut mtg.notifies {
                 n.t = (n.t * scale).min((new_len - 0.01).max(0.0));
                 if n.dur > 0.0 {
                     n.dur = (n.dur * scale).min((new_len - n.t).max(0.01));
                 }
             }
+
+            if let Some(sl) = slot_info {
+                let hits = mtg.notifies.iter().filter(|n| n.cls.to_ascii_lowercase().contains("hitframe")).count();
+                binding_log.push(format!(
+                    "[{}/{}/{}/#{}] {} -> {} (len={:.2}s, hitframes={hits})",
+                    if sl.is_air { "Air" } else { "Gnd" },
+                    sl.button,
+                    sl.direction,
+                    sl.combo_step,
+                    mname,
+                    src.asset_name,
+                    new_len
+                ));
+            }
+        }
+    }
+
+    for (clip, ba) in new_box_anims {
+        cd.boxes.anims.entry(clip).or_insert(ba);
+    }
+    if let Some(fb) = fallback_box_anim {
+        for a in anim_metas {
+            cd.boxes.anims.entry(a.asset_name.clone()).or_insert_with(|| {
+                let mut ba = fb.clone();
+                ba.length = a.length.max(0.1);
+                ba
+            });
         }
     }
 
@@ -1078,6 +1354,7 @@ fn patch_char_data(
         );
     }
     cd.fighter.skins = Some(skin_looks);
+    binding_log
 }
 
 fn build_fighter_entry(
