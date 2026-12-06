@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use mvs_data::fighter::{LookMeshes, SkinLook, SkinLookAudio, SubMesh};
 use mvs_data::{CharData, CustomCharMeta};
 use mvs_iostore::assets::anim::read_anim_sequence;
@@ -116,14 +116,29 @@ fn detect_store_dir() -> Option<PathBuf> {
         && let Some(dir) = exe.parent()
     {
         candidates.push(dir.join("store"));
+        candidates.push(dir.join("data").join("store"));
         if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("data").join("store"));
             candidates.push(parent.join("store"));
             candidates.push(parent.join("content").join("store"));
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("store"));
+        candidates.push(cwd.join("data").join("store"));
         candidates.push(cwd.join("content").join("store"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("data").join("store"));
+        }
+    }
+    for env_key in ["APPDATA", "LOCALAPPDATA"] {
+        if let Ok(base) = std::env::var(env_key) {
+            let b = PathBuf::from(base);
+            candidates.push(b.join("MVS Classic").join("store"));
+            candidates.push(b.join("MVS Classic").join("data").join("store"));
+            candidates.push(b.join("mvs-classic").join("store"));
+            candidates.push(b.join("mvs-classic").join("data").join("store"));
+        }
     }
     candidates.into_iter().find(|p| p.join("store.json").is_file())
 }
@@ -192,10 +207,12 @@ pub fn install_relaunch_character(
         .ok_or_else(|| format!("no base store manifest in {}", store_dir.display()))?;
     let base_mat_pack = open_base_pack(store_dir, &base_manifest, "material")?;
 
-    let (skin_donor_path, skin_donor_mvmt) = find_donor_material_by_ctx(&base_mat_pack, "skin")
-        .ok_or_else(|| "base store has no ?ctx=skin character donor material".to_owned())?;
-    let (slate_donor_path, slate_donor_mvmt) = find_donor_material_by_ctx(&base_mat_pack, "slate")
-        .ok_or_else(|| "base store has no ?ctx=slate portrait donor material".to_owned())?;
+    let (skin_donor_path, skin_donor_mvmt) =
+        find_donor_skin_material(store_dir, &base_manifest, &base_mat_pack, donor_char)
+            .ok_or_else(|| "base store has no character skin donor material".to_owned())?;
+    let (slate_donor_path, slate_donor_mvmt) =
+        find_donor_slate_material(store_dir, &base_manifest, &base_mat_pack, donor_char)
+            .ok_or_else(|| "base store has no slate portrait donor material".to_owned())?;
     let _ = writeln!(log, "skin donor:   {skin_donor_path}");
     let _ = writeln!(log, "slate donor:  {slate_donor_path}");
     write_checkpoint(out_path, &log, "mounting relaunch install...");
@@ -341,15 +358,23 @@ pub fn install_relaunch_character(
         }
     }
 
-    // Re-parent materials: portrait/icon/UI materials -> ?ctx=slate; character mesh materials -> ?ctx=skin.
+    // Re-parent materials: material pack entries are keyed by bare object path (no `?ctx=`), while
+    // fighter/ui entries reference them as DrawRefs (`<path>?ctx=skin` / `<path>?ctx=slate`).
     let mut materials: IndexMap<String, Vec<u8>> = IndexMap::new();
+    let mut skin_mat_paths: IndexSet<String> = IndexSet::new();
+    let mut slate_mat_paths: IndexSet<String> = IndexSet::new();
     for mi in &raw_materials {
         let is_ui = is_ui_material(mi);
         let (ctx, donor_bytes) =
             if is_ui { ("slate", slate_donor_mvmt.as_slice()) } else { ("skin", skin_donor_mvmt.as_slice()) };
         match catch_res(|| reparent_ue_material(donor_bytes, mi, &texture_infos)) {
             Ok(mvmt) => {
-                materials.insert(format!("{}?ctx={ctx}", mi.path), mvmt);
+                if is_ui {
+                    slate_mat_paths.insert(mi.path.clone());
+                } else {
+                    skin_mat_paths.insert(mi.path.clone());
+                }
+                materials.insert(mi.path.clone(), mvmt);
             }
             Err(e) => warnings.push(format!("{}: MVMT re-parent ({ctx}): {e}", mi.path)),
         }
@@ -433,7 +458,7 @@ pub fn install_relaunch_character(
     patch_char_data(&mut char_data, &char_key, donor_char, &default_body_mesh, &skins, &mesh_meta, &anim_metas);
 
     // 2. Build /Fighter/<key>.<key> draws JSON.
-    let fighter_json = build_fighter_entry(&char_key, &skins, &primary_body_mesh_for, &mesh_meta, &materials)?;
+    let fighter_json = build_fighter_entry(&char_key, &skins, &primary_body_mesh_for, &mesh_meta, &skin_mat_paths)?;
 
     // 3. Build additive menuscene entries (Podium + Preview/<key>/Default + per-skin Previews).
     let menuscene_entries =
@@ -447,7 +472,7 @@ pub fn install_relaunch_character(
         donor_char,
         &cmeta,
         &skins,
-        &materials,
+        &slate_mat_paths,
         &textures,
         &texture_infos,
     )?;
@@ -582,44 +607,125 @@ fn write_kind_pack(
     Ok(())
 }
 
-fn find_donor_material_by_ctx(pack: &Pack, ctx: &str) -> Option<(String, Vec<u8>)> {
-    let suffix = format!("?ctx={ctx}");
-    let mut fallback: Option<String> = None;
-    for path in pack.paths() {
-        if !path.ends_with(&suffix) {
-            continue;
-        }
-        let low = path.to_ascii_lowercase();
-        if ctx == "slate" {
-            if (low.contains("characterselectportraitmaterial") || low.contains("varianticonmaterial"))
-                && let Ok(b) = pack.bytes(path)
-            {
-                return Some((path.to_owned(), b));
-            }
-            if fallback.is_none() && (low.contains("portrait") || low.contains("char")) {
-                fallback = Some(path.to_owned());
-            }
-        } else {
-            if !low.contains("/characters/") {
-                continue;
-            }
-            let leaf = low.rsplit('/').next().unwrap_or(&low);
-            if fallback.is_none() {
-                fallback = Some(path.to_owned());
-            }
-            let noisy = ["outline", "eye", "hair", "shadow", "vfx", "fx_", "portrait", "ui_", "alpha", "glass"]
-                .iter()
-                .any(|k| leaf.contains(k));
-            if !noisy
-                && (leaf.starts_with("mi_") || leaf.contains("_mic"))
-                && let Ok(b) = pack.bytes(path)
-            {
-                return Some((path.to_owned(), b));
+fn strip_draw_ctx(draw_ref: &str) -> &str {
+    draw_ref.split_once("?ctx=").map_or(draw_ref, |(m, _)| m)
+}
+
+fn find_donor_skin_material(
+    store_dir: &Path,
+    base_manifest: &mvs_store::Manifest,
+    mat_pack: &Pack,
+    donor_char: &str,
+) -> Option<(String, Vec<u8>)> {
+    // 1. Prefer an actual `?ctx=skin` DrawRef from the donor fighter's `skinSlots`.
+    if let Ok(fighter_pack) = open_base_pack(store_dir, base_manifest, "fighter") {
+        let entry_path = exported(&fighter_entry_path(donor_char));
+        if let Ok(bytes) = fighter_pack.bytes(&entry_path)
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(slots) = v.get("skinSlots").and_then(|s| s.as_object())
+        {
+            for per_mesh in slots.values().filter_map(|m| m.as_object()) {
+                for mesh in per_mesh.values() {
+                    for team in ["local", "menu", "red", "blue"] {
+                        let Some(arr) = mesh.get(team).and_then(|a| a.as_array()) else { continue };
+                        for draw in arr.iter().filter_map(|x| x.as_str()) {
+                            if !draw.ends_with("?ctx=skin") {
+                                continue;
+                            }
+                            let bare = strip_draw_ctx(draw);
+                            let leaf = bare.rsplit('/').next().unwrap_or(bare).to_ascii_lowercase();
+                            let noisy = ["outline", "eye", "shadow", "vfx", "fx_", "alpha", "glass"]
+                                .iter()
+                                .any(|k| leaf.contains(k));
+                            if !noisy && let Ok(b) = mat_pack.bytes(bare) {
+                                return Some((bare.to_owned(), b));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    let fb = fallback.or_else(|| pack.paths().find(|p| p.ends_with(&suffix)).map(str::to_owned))?;
-    let bytes = pack.bytes(&fb).ok()?;
+
+    // 2. Fallback: scan material pack bare paths under `/characters/`.
+    let mut fallback: Option<String> = None;
+    for path in mat_pack.paths() {
+        let low = path.to_ascii_lowercase();
+        if !low.contains("/characters/") {
+            continue;
+        }
+        let leaf = low.rsplit('/').next().unwrap_or(&low);
+        let noisy = ["outline", "eye", "hair", "shadow", "vfx", "fx_", "portrait", "ui_", "alpha", "glass"]
+            .iter()
+            .any(|k| leaf.contains(k));
+        if fallback.is_none() && !noisy {
+            fallback = Some(path.to_owned());
+        }
+        if !noisy
+            && (leaf.starts_with("mi_") || leaf.contains("_mic"))
+            && let Ok(b) = mat_pack.bytes(path)
+        {
+            return Some((path.to_owned(), b));
+        }
+    }
+    let fb = fallback?;
+    let bytes = mat_pack.bytes(&fb).ok()?;
+    Some((fb, bytes))
+}
+
+fn find_donor_slate_material(
+    store_dir: &Path,
+    base_manifest: &mvs_store::Manifest,
+    mat_pack: &Pack,
+    donor_char: &str,
+) -> Option<(String, Vec<u8>)> {
+    // 1. Prefer the donor fighter's actual Character Select portrait material from `ui/menu`.
+    if let Ok(ui_pack) = open_base_pack(store_dir, base_manifest, "ui") {
+        let menu_path = exported(&ui_entry_path("menu"));
+        if let Ok(bytes) = ui_pack.bytes(&menu_path)
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(mats) = v.get("materials").and_then(|m| m.as_object())
+        {
+            if let Some(portrait_key) = v
+                .get("roster")
+                .and_then(|r| r.as_array())
+                .and_then(|arr| arr.iter().find(|e| e.get("fighter").and_then(|f| f.as_str()) == Some(donor_char)))
+                .and_then(|e| e.get("portrait"))
+                .and_then(|p| p.as_str())
+                && let Some(draw_ref) = mats.get(portrait_key).and_then(|d| d.as_str())
+            {
+                let bare = strip_draw_ctx(draw_ref);
+                if let Ok(b) = mat_pack.bytes(bare) {
+                    return Some((bare.to_owned(), b));
+                }
+            }
+            for draw_ref in mats.values().filter_map(|d| d.as_str()) {
+                let low = draw_ref.to_ascii_lowercase();
+                if low.contains("characterselectportraitmaterial") || low.contains("varianticonmaterial") {
+                    let bare = strip_draw_ctx(draw_ref);
+                    if let Ok(b) = mat_pack.bytes(bare) {
+                        return Some((bare.to_owned(), b));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: scan material pack bare paths for portrait materials.
+    let mut fallback: Option<String> = None;
+    for path in mat_pack.paths() {
+        let low = path.to_ascii_lowercase();
+        if (low.contains("characterselectportraitmaterial") || low.contains("varianticonmaterial"))
+            && let Ok(b) = mat_pack.bytes(path)
+        {
+            return Some((path.to_owned(), b));
+        }
+        if fallback.is_none() && low.contains("portrait") {
+            fallback = Some(path.to_owned());
+        }
+    }
+    let fb = fallback?;
+    let bytes = mat_pack.bytes(&fb).ok()?;
     Some((fb, bytes))
 }
 
@@ -798,11 +904,11 @@ fn build_fighter_entry(
     skins: &[DecodedSkinMeta],
     primary_body_mesh_for: &dyn Fn(&DecodedSkinMeta) -> Option<String>,
     mesh_meta: &IndexMap<String, UeSkeletalMesh>,
-    materials: &IndexMap<String, Vec<u8>>,
+    skin_mat_paths: &IndexSet<String>,
 ) -> Result<Vec<u8>, String> {
     let mut looks: IndexMap<String, LookMeshes> = IndexMap::new();
     let mut skin_slots: IndexMap<String, IndexMap<String, SkinMesh>> = IndexMap::new();
-    let fallback_skin_draw = materials.keys().find(|k| k.ends_with("?ctx=skin")).cloned();
+    let fallback_skin_draw = skin_mat_paths.first().map(|p| format!("{p}?ctx=skin"));
 
     for sk in skins {
         let Some(body_path) = primary_body_mesh_for(sk) else { continue };
@@ -834,8 +940,8 @@ fn build_fighter_entry(
                 .or_else(|| {
                     mesh_meta.get(&body_path).and_then(|m| m.materials.get(si)).and_then(|sm| sm.material.clone())
                 })
+                .filter(|p| skin_mat_paths.contains(p))
                 .map(|p| format!("{p}?ctx=skin"))
-                .filter(|d| materials.contains_key(d))
                 .or_else(|| fallback_skin_draw.clone());
             slots_vec.push(candidate);
         }
@@ -985,7 +1091,7 @@ fn build_ui_entries(
     donor_char: &str,
     cmeta: &DecodedCharMeta,
     skins: &[DecodedSkinMeta],
-    materials: &IndexMap<String, Vec<u8>>,
+    slate_mat_paths: &IndexSet<String>,
     textures: &IndexMap<String, Vec<u8>>,
     texture_infos: &IndexMap<String, TextureInfo>,
 ) -> Result<IndexMap<String, Vec<u8>>, String> {
@@ -999,25 +1105,25 @@ fn build_ui_entries(
         .select_portrait_mat
         .clone()
         .or_else(|| def_skin.variant_icon_mat.clone())
-        .filter(|p| materials.contains_key(&format!("{p}?ctx=slate")));
+        .filter(|p| slate_mat_paths.contains(p));
     let collections_mat_path = cmeta
         .collections_portrait_mat
         .clone()
         .or_else(|| portrait_mat_path.clone())
-        .filter(|p| materials.contains_key(&format!("{p}?ctx=slate")));
+        .filter(|p| slate_mat_paths.contains(p));
     let portrait_tex_path =
         cmeta.reward_thumb.clone().or_else(|| def_skin.reward_thumb.clone()).filter(|p| textures.contains_key(p));
 
-    // Patch menu bundle.
+    // Patch menu bundle (fields `fighters`, `roster`, `cosmetics`, `materials`, `textures` are top-level).
     let menu_path = exported(&ui_entry_path("menu"));
     if let Ok(menu_bytes) = ui_pack.bytes(&menu_path)
         && let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&menu_bytes)
     {
-        // Register Marceline's slate materials and portrait textures in the bundle.
+        // Register character's slate materials (as `?ctx=slate` DrawRefs) and portrait textures in the bundle.
         let reg_mat = |root: &mut serde_json::Value, obj_path: &str| -> String {
             let key = asset_short(obj_path).to_owned();
             if let Some(m) = root.get_mut("materials").and_then(|v| v.as_object_mut()) {
-                m.insert(key.clone(), serde_json::Value::String(obj_path.to_owned()));
+                m.insert(key.clone(), serde_json::Value::String(format!("{obj_path}?ctx=slate")));
             }
             key
         };
@@ -1026,7 +1132,19 @@ fn build_ui_entries(
             if let Some(t) = root.get_mut("textures").and_then(|v| v.as_object_mut()) {
                 let (w, h) =
                     texture_infos.get(&obj_path.to_ascii_lowercase()).map_or((512, 512), |i| (i.width, i.height));
-                t.insert(key.clone(), serde_json::json!({ "path": obj_path, "width": w, "height": h }));
+                t.insert(
+                    key.clone(),
+                    serde_json::json!({
+                        "path": obj_path,
+                        "srgb": true,
+                        "ax": "TA_Clamp",
+                        "ay": "TA_Clamp",
+                        "filter": "TF_Bilinear",
+                        "w": w,
+                        "h": h,
+                        "mips": 1,
+                    }),
+                );
             }
             key
         };
@@ -1037,8 +1155,7 @@ fn build_ui_entries(
 
         // Fallback to donor portrait key if no slate portrait material was re-parented.
         let donor_portrait = root
-            .get("menu")
-            .and_then(|m| m.get("roster"))
+            .get("roster")
             .and_then(|r| r.as_array())
             .and_then(|arr| arr.iter().find(|e| e.get("fighter").and_then(|f| f.as_str()) == Some(donor_char)))
             .and_then(|e| e.get("portrait"))
@@ -1056,7 +1173,7 @@ fn build_ui_entries(
             let icon_k = sk
                 .variant_icon_mat
                 .as_deref()
-                .filter(|p| materials.contains_key(&format!("{p}?ctx=slate")))
+                .filter(|p| slate_mat_paths.contains(*p))
                 .map(|p| reg_mat(&mut root, p))
                 .unwrap_or_else(|| portrait_name.clone());
             let sk_thumb = sk
@@ -1077,68 +1194,66 @@ fn build_ui_entries(
             }));
         }
 
-        if let Some(menu) = root.get_mut("menu").and_then(|v| v.as_object_mut()) {
-            // 1. Add to menu.fighters[char_key]
-            if let Some(fighters) = menu.get_mut("fighters").and_then(|v| v.as_object_mut()) {
-                let mut f_entry = fighters.get(donor_char).cloned().unwrap_or_else(|| serde_json::json!({}));
-                if let Some(obj) = f_entry.as_object_mut() {
-                    obj.insert("slug".into(), serde_json::json!(cmeta.slug));
-                    obj.insert("displayName".into(), serde_json::json!(cmeta.display_name));
-                    obj.insert(
-                        "skin".into(),
-                        serde_json::json!({
-                            "name": def_skin.asset_name,
-                            "slug": def_skin.slug,
-                            "displayName": def_skin.display_name,
-                            "icon": portrait_name,
-                        }),
-                    );
-                    obj.insert("skins".into(), serde_json::Value::Array(skin_infos));
-                    if let Some(ck) = &collections_key {
-                        obj.insert("collectionsPortrait".into(), serde_json::json!(ck));
-                    }
-                    obj.insert("bio".into(), serde_json::json!(""));
-                }
-                fighters.insert(char_key.to_owned(), f_entry);
-            }
-
-            // 2. Append to menu.roster (Character Select grid!)
-            if let Some(roster) = menu.get_mut("roster").and_then(|v| v.as_array_mut()) {
-                roster.retain(|e| e.get("fighter").and_then(|f| f.as_str()) != Some(char_key));
-                let mut tile = roster
-                    .iter()
-                    .find(|e| e.get("fighter").and_then(|f| f.as_str()) == Some(donor_char))
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}));
-                if let Some(obj) = tile.as_object_mut() {
-                    obj.insert("slug".into(), serde_json::json!(cmeta.slug));
-                    obj.insert("displayName".into(), serde_json::json!(cmeta.display_name));
-                    obj.insert("portrait".into(), serde_json::json!(portrait_name));
-                    obj.insert("class".into(), serde_json::json!(cmeta.class_tail));
-                    obj.insert("fighter".into(), serde_json::json!(char_key));
-                    obj.insert("experimental".into(), serde_json::json!(true));
-                    if let Some(ck) = &collections_key {
-                        obj.insert("collectionsPortrait".into(), serde_json::json!(ck));
-                    }
-                }
-                roster.push(tile);
-            }
-
-            // 3. Register in menu.cosmetics.characters
-            if let Some(cos) = menu.get_mut("cosmetics").and_then(|v| v.as_object_mut())
-                && let Some(chars) = cos.get_mut("characters").and_then(|v| v.as_object_mut())
-            {
-                let slug_key = if cmeta.slug.is_empty() { format!("character_{char_key}") } else { cmeta.slug.clone() };
-                chars.insert(
-                    slug_key,
+        // 1. Add to top-level `fighters[char_key]`
+        if let Some(fighters) = root.get_mut("fighters").and_then(|v| v.as_object_mut()) {
+            let mut f_entry = fighters.get(donor_char).cloned().unwrap_or_else(|| serde_json::json!({}));
+            if let Some(obj) = f_entry.as_object_mut() {
+                obj.insert("slug".into(), serde_json::json!(cmeta.slug));
+                obj.insert("displayName".into(), serde_json::json!(cmeta.display_name));
+                obj.insert(
+                    "skin".into(),
                     serde_json::json!({
-                        "key": char_key,
-                        "fighter": char_key,
-                        "taunts": [],
-                        "default_taunt": "",
+                        "name": def_skin.asset_name,
+                        "slug": def_skin.slug,
+                        "displayName": def_skin.display_name,
+                        "icon": portrait_name,
                     }),
                 );
+                obj.insert("skins".into(), serde_json::Value::Array(skin_infos));
+                if let Some(ck) = &collections_key {
+                    obj.insert("collectionsPortrait".into(), serde_json::json!(ck));
+                }
+                obj.insert("bio".into(), serde_json::json!(""));
             }
+            fighters.insert(char_key.to_owned(), f_entry);
+        }
+
+        // 2. Append to top-level `roster` (Character Select grid!)
+        if let Some(roster) = root.get_mut("roster").and_then(|v| v.as_array_mut()) {
+            roster.retain(|e| e.get("fighter").and_then(|f| f.as_str()) != Some(char_key));
+            let mut tile = roster
+                .iter()
+                .find(|e| e.get("fighter").and_then(|f| f.as_str()) == Some(donor_char))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            if let Some(obj) = tile.as_object_mut() {
+                obj.insert("slug".into(), serde_json::json!(cmeta.slug));
+                obj.insert("displayName".into(), serde_json::json!(cmeta.display_name));
+                obj.insert("portrait".into(), serde_json::json!(portrait_name));
+                obj.insert("class".into(), serde_json::json!(cmeta.class_tail));
+                obj.insert("fighter".into(), serde_json::json!(char_key));
+                obj.insert("experimental".into(), serde_json::json!(true));
+                if let Some(ck) = &collections_key {
+                    obj.insert("collectionsPortrait".into(), serde_json::json!(ck));
+                }
+            }
+            roster.push(tile);
+        }
+
+        // 3. Register in top-level `cosmetics.characters`
+        if let Some(cos) = root.get_mut("cosmetics").and_then(|v| v.as_object_mut())
+            && let Some(chars) = cos.get_mut("characters").and_then(|v| v.as_object_mut())
+        {
+            let slug_key = if cmeta.slug.is_empty() { format!("character_{char_key}") } else { cmeta.slug.clone() };
+            chars.insert(
+                slug_key,
+                serde_json::json!({
+                    "key": char_key,
+                    "fighter": char_key,
+                    "taunts": [],
+                    "default_taunt": "",
+                }),
+            );
         }
         out.insert(menu_path, serde_json::to_vec(&root).map_err(|e| format!("encode menu ui: {e}"))?);
     }
@@ -1151,7 +1266,7 @@ fn build_ui_entries(
         let portrait_key = if let Some(mp) = portrait_mat_path.as_deref() {
             let k = asset_short(mp).to_owned();
             if let Some(m) = root.get_mut("materials").and_then(|v| v.as_object_mut()) {
-                m.insert(k.clone(), serde_json::Value::String(mp.to_owned()));
+                m.insert(k.clone(), serde_json::Value::String(format!("{mp}?ctx=slate")));
             }
             Some(k)
         } else {
