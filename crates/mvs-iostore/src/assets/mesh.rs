@@ -34,7 +34,7 @@ impl Default for MeshReadOptions {
             has_visible_in_ray_tracing: true,
             cloth_mapping_lods_2d: true,
             material_has_overlay_interface: false,
-            has_16bit_bone_weights_flag: true,
+            has_16bit_bone_weights_flag: false,
             has_lod_cooked_out_flag: true,
         }
     }
@@ -721,7 +721,8 @@ mod tests {
 
         let hdr = ZenPackageHeader::parse(&raw).unwrap();
         let cx = PropContext::ue5(&hdr, None, None);
-        let mesh = read_skeletal_mesh(&raw, 0, &cx, 0, None, MeshReadOptions::default()).unwrap();
+        let opts = MeshReadOptions { has_16bit_bone_weights_flag: true, ..MeshReadOptions::default() };
+        let mesh = read_skeletal_mesh(&raw, 0, &cx, 0, None, opts).unwrap();
         assert_eq!(mesh.materials.len(), 1);
         assert_eq!(mesh.materials[0].slot_name, "Body");
         assert_eq!(mesh.materials[0].material.as_deref(), Some("/Game/Characters/Marceline/MI_Marceline.MI_Marceline"));

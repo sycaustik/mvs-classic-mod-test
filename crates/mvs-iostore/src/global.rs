@@ -70,8 +70,8 @@ impl PackageObjectIndex {
             2 => {
                 let raw = self.0 & ((1u64 << 62) - 1);
                 ObjectIndexKind::PackageImport {
-                    imported_package_index: (raw & 0xFFFF_FFFF) as u32,
-                    imported_public_export_hash_index: (raw >> 32) as u32,
+                    imported_package_index: (raw >> 32) as u32,
+                    imported_public_export_hash_index: (raw & 0xFFFF_FFFF) as u32,
                 }
             }
             _ => ObjectIndexKind::Null,

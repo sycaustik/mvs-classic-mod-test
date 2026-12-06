@@ -702,6 +702,39 @@ fn read_struct_value(r: &mut Reader<'_>, struct_name: &str, cx: &PropContext<'_>
             let asset = read_fname(r, cx)?;
             Ok(UeValue::SoftObject { package: pkg, asset, sub_path: String::new() })
         }
+        "PfgFixedPoint" => {
+            let mut m = IndexMap::new();
+            m.insert("Data".into(), UeValue::Int(r.i64()?));
+            Ok(UeValue::Struct(m))
+        }
+        "PfgFixedVector2D" => {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), UeValue::Int(r.i64()?));
+            m.insert("Y".into(), UeValue::Int(r.i64()?));
+            Ok(UeValue::Struct(m))
+        }
+        "PfgFixedVector" => {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), UeValue::Int(r.i64()?));
+            m.insert("Y".into(), UeValue::Int(r.i64()?));
+            m.insert("Z".into(), UeValue::Int(r.i64()?));
+            Ok(UeValue::Struct(m))
+        }
+        "PfgFixedRotator" => {
+            let mut m = IndexMap::new();
+            m.insert("Roll".into(), UeValue::Int(r.i64()?));
+            m.insert("Pitch".into(), UeValue::Int(r.i64()?));
+            m.insert("Yaw".into(), UeValue::Int(r.i64()?));
+            Ok(UeValue::Struct(m))
+        }
+        "PfgFixedQuat" => {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), UeValue::Int(r.i64()?));
+            m.insert("Y".into(), UeValue::Int(r.i64()?));
+            m.insert("Z".into(), UeValue::Int(r.i64()?));
+            m.insert("W".into(), UeValue::Int(r.i64()?));
+            Ok(UeValue::Struct(m))
+        }
         "GameplayTagContainer" => {
             let count = usize::try_from(r.i32()?).map_err(|_| IoStoreError::Format("negative tag count".into()))?;
             if count.checked_mul(8).is_none_or(|n| n > r.remaining()) {
@@ -1408,7 +1441,7 @@ mod tests {
 
         // PackageImport(0, 0) -> M_CharacterMaster; PackageImport(1, 0) -> T_Marceline_D
         let imp0 = PackageObjectIndex(2u64 << 62);
-        let imp1 = PackageObjectIndex((2u64 << 62) | 1);
+        let imp1 = PackageObjectIndex((2u64 << 62) | (1u64 << 32));
 
         let imp_off = 52 + pkg_names.len();
         let exp_off = imp_off + 16; // 2 imports
