@@ -380,29 +380,34 @@ pub fn install_relaunch_character(
                                 .resolved_exports(mount.global_script.as_ref())
                                 .into_iter()
                                 .filter(|e| !e.is_top_level)
-                                .map(|e| {
+                                .filter_map(|e| {
                                     let cls = e.class_path.rsplit(['.', ':']).next().unwrap_or(&e.class_path);
                                     let lc = cls.to_ascii_lowercase();
+                                    if lc.starts_with("ak_") || lc.contains("condition") || lc == "mvsactiongroup" {
+                                        return None;
+                                    }
                                     if (lc.contains("hit")
                                         || lc.contains("spawn")
                                         || lc.contains("move")
-                                        || lc.contains("branch")
-                                        || lc.contains("attack")
                                         || lc.contains("vis")
-                                        || lc.contains("mesh"))
+                                        || lc.contains("mesh")
+                                        || lc.contains("proj")
+                                        || lc.contains("stake")
+                                        || lc.contains("charge")
+                                        || lc.contains("attack"))
                                         && let Ok((ip, _)) =
                                             catch_res(|| read_export_object_partial(&raw, e.index, &cx))
                                     {
-                                        let ks: Vec<&str> = ip.keys().map(String::as_str).take(6).collect();
-                                        return format!("{cls}{ks:?}");
+                                        let ks: Vec<&str> = ip.keys().map(String::as_str).take(8).collect();
+                                        return Some(format!("{cls}{ks:?}"));
                                     }
-                                    cls.to_owned()
+                                    Some(cls.to_owned())
                                 })
                                 .collect();
                             fad_probes.push(format!(
-                                "MTG {name}: inner({}): {}",
+                                "MTG {name}: combat_inner({}): {}",
                                 inner.len(),
-                                inner.iter().take(14).cloned().collect::<Vec<_>>().join(", ")
+                                inner.iter().take(18).cloned().collect::<Vec<_>>().join(", ")
                             ));
                         }
                         if let Some(m) = parse_ue_montage(&obj_path, &obj.props) {
@@ -1459,6 +1464,70 @@ fn patch_char_data(
         .find(|n| n.cls == "AnimNotify_Hitframe_C")
         .cloned();
 
+    // Bind `cd.def.nav` navigation montages (`dash`, `dash_turn`, `fwd_evade`, `spot_dodge`, `wall_jump`, `evades`)
+    // directly to Marceline's exact `C031_Nav_*` / `C031_Evade_*` clips so walking/dashing NEVER plays Down Air!
+    cd.def.nav_sets.clear();
+    let mut nav_montage_clips: IndexMap<String, String> = IndexMap::new();
+    let pick_nav_clip = |needles: &[&str]| -> Option<String> {
+        for needle in needles {
+            if let Some(a) = anim_metas.iter().find(|a| a.asset_name.to_ascii_lowercase().ends_with(needle)) {
+                return Some(a.asset_name.clone());
+            }
+        }
+        None
+    };
+    if let Some(m) = cd.def.nav.dash.clone()
+        && let Some(c) = pick_nav_clip(&["_nav_run_start", "_nav_run"])
+    {
+        nav_montage_clips.insert(m, c);
+    }
+    if let Some(m) = cd.def.nav.dash_turn.clone()
+        && let Some(c) = pick_nav_clip(&["_nav_run_turn", "_nav_run"])
+    {
+        nav_montage_clips.insert(m, c);
+    }
+    if let Some(m) = cd.def.nav.fwd_evade.clone()
+        && let Some(c) = pick_nav_clip(&["_evade_f", "_evade_air_f"])
+    {
+        nav_montage_clips.insert(m, c);
+    }
+    if let Some(m) = cd.def.nav.spot_dodge.clone()
+        && let Some(c) = pick_nav_clip(&["_evade_n", "_evade_air_n"])
+    {
+        nav_montage_clips.insert(m, c);
+    }
+    if let Some(m) = cd.def.nav.wall_jump.clone()
+        && let Some(c) = pick_nav_clip(&["_nav_wall_jump", "_nav_jump"])
+    {
+        nav_montage_clips.insert(m, c);
+    }
+    if let Some(evades) = &cd.def.nav.evades {
+        for ev in evades {
+            if ev.attack_montage.is_empty() || nav_montage_clips.contains_key(&ev.attack_montage) {
+                continue;
+            }
+            let ml = ev.attack_montage.to_ascii_lowercase();
+            let clip = if ml.contains("air") {
+                if ml.contains("down") {
+                    pick_nav_clip(&["_evade_air_down", "_evade_air_df", "_evade_air_n"])
+                } else if ml.contains("up") {
+                    pick_nav_clip(&["_evade_air_up", "_evade_air_uf", "_evade_air_n"])
+                } else if ml.contains("f") || ml.contains("side") {
+                    pick_nav_clip(&["_evade_air_f", "_evade_air_n"])
+                } else {
+                    pick_nav_clip(&["_evade_air_n", "_evade_air_f"])
+                }
+            } else if ml.contains("f") || ml.contains("side") {
+                pick_nav_clip(&["_evade_f", "_evade_n"])
+            } else {
+                pick_nav_clip(&["_evade_n", "_evade_f"])
+            };
+            if let Some(c) = clip {
+                nav_montage_clips.insert(ev.attack_montage.clone(), c);
+            }
+        }
+    }
+
     // Discover exact (Ground/Air, Button, Direction, ComboStep) for every donor montage from branch_groups,
     // re-bind to Marceline's real UE5 AnimMontage, strip Shaggy-specific notifies, and alias cd.boxes.anims
     // so mvs-sim's hitbox & hurtbox lookups succeed on every frame!
@@ -1470,6 +1539,33 @@ fn patch_char_data(
     if !decoded_montages.is_empty() {
         let valid_clips: IndexSet<&str> = anim_metas.iter().map(|a| a.asset_name.as_str()).collect();
         for (mname, mtg) in cd.fighter.montages.iter_mut() {
+            // 1. Handle navigation montages (`dash`, `dash_turn`, `evades`, `wall_jump`) directly with exact Nav/Evade clips!
+            if let Some(nav_clip) = nav_montage_clips.get(mname) {
+                let clip_len = anim_len_by_name.get(nav_clip.as_str()).copied().unwrap_or(0.35).max(0.1);
+                let seg = Segment {
+                    anim: nav_clip.clone(),
+                    anim_type: "AnimSequence".into(),
+                    start: 0.0,
+                    a0: 0.0,
+                    a1: clip_len,
+                    rate: 1.0,
+                    loops: 1.0,
+                };
+                if let Some(slot) = mtg.slots.first_mut() {
+                    slot.segments = vec![seg];
+                } else {
+                    mtg.slots.push(Slot {
+                        slot: "DefaultSlot".into(),
+                        segments: vec![seg],
+                        empty_segments: None,
+                        additive: None,
+                    });
+                }
+                mtg.notifies
+                    .retain(|n| is_generic_combat_notify(&n.cls) && !n.cls.to_ascii_lowercase().contains("hitframe"));
+                continue;
+            }
+
             let slot_info = move_slots.get(mname);
             let Some(src) = pick_montage_for_slot(decoded_montages, mname, slot_info) else { continue };
             let usable_segs: Vec<Segment> =
@@ -1535,7 +1631,7 @@ fn patch_char_data(
                 mtg.notifies.push(hf);
             }
 
-            // Transform into Demon/Bat Form (`C031_B_SkelMesh`) during her Demon Form Specials (Down/Up/Air-Forward Specials)!
+            // Transform into Demon/Bat Form (`C031_B_SkelMesh`) during her Demon Form Specials!
             let src_low = src.asset_name.to_ascii_lowercase();
             let wants_demon = has_demon_form
                 && is_special_slot
@@ -1546,11 +1642,14 @@ fn patch_char_data(
             if wants_demon {
                 let t0 = (new_len * 0.08).min((new_len - 0.1).max(0.0));
                 let dur = (new_len * 0.80).clamp(0.15, (new_len - t0).max(0.05));
-                // Show DemonForm on begin and RE-HIDE it on end (`ReverseAtNotifyEnd = true`).
+                let always_dur = (dur - 0.03).max(0.05);
+                // Show DemonForm on begin and ALWAYS re-hide on end OR blend-out/cancel!
                 let mut sub_p = DataProps::new();
                 sub_p.insert("SubmeshTag".into(), DataValue::Str("demonform".into()));
                 sub_p.insert("Visible".into(), DataValue::Bool(true));
                 sub_p.insert("ReverseAtNotifyEnd".into(), DataValue::Bool(true));
+                sub_p.insert("ReverseWhenAnimBlendsOut".into(), DataValue::Bool(true));
+                sub_p.insert("key".into(), DataValue::Str(format!("demon_{mname}")));
                 mtg.notifies.push(Notify {
                     cls: "AnimNotify_SetSubmeshVisibility_C".into(),
                     inst: None,
@@ -1567,7 +1666,7 @@ fn patch_char_data(
                     cls: "AnimNotify_AddInvisibility_C".into(),
                     inst: None,
                     t: t0,
-                    dur,
+                    dur: always_dur,
                     state: true,
                     tick: NotifyTick::Queued,
                     track: 9,
@@ -1581,7 +1680,7 @@ fn patch_char_data(
                     cls: "AnimNotify_SetSubmeshAlwaysVisible_C".into(),
                     inst: None,
                     t: t0,
-                    dur,
+                    dur: always_dur,
                     state: true,
                     tick: NotifyTick::Queued,
                     track: 9,
@@ -1596,6 +1695,8 @@ fn patch_char_data(
                 gp.insert("SubmeshTag".into(), DataValue::Str(g_tag.clone()));
                 gp.insert("Visible".into(), DataValue::Bool(true));
                 gp.insert("ReverseAtNotifyEnd".into(), DataValue::Bool(true));
+                gp.insert("ReverseWhenAnimBlendsOut".into(), DataValue::Bool(true));
+                gp.insert("key".into(), DataValue::Str(format!("guitar_{mname}")));
                 mtg.notifies.push(Notify {
                     cls: "AnimNotify_SetSubmeshVisibility_C".into(),
                     inst: None,
@@ -1678,12 +1779,20 @@ fn build_fighter_entry(
 ) -> Result<Vec<u8>, String> {
     let mut looks: IndexMap<String, LookMeshes> = IndexMap::new();
     let mut skin_slots: IndexMap<String, IndexMap<String, SkinMesh>> = IndexMap::new();
-    let fallback_skin_draw = skin_mat_paths.first().map(|p| format!("{p}?ctx=skin"));
+    let fallback_skin_draw = skin_mat_paths
+        .iter()
+        .find(|p| {
+            let l = p.to_ascii_lowercase();
+            !l.contains("invisible") && !l.contains("outline") && !l.contains("shadow") && !l.contains("vfx")
+        })
+        .or_else(|| skin_mat_paths.first())
+        .map(|p| format!("{p}?ctx=skin"));
 
     let make_skin_mesh = |mesh_path: &str, overrides: &[String]| -> SkinMesh {
         let slot_count = mesh_meta.get(mesh_path).map_or(1, |m| m.materials.len().max(1));
         let mut slots_vec: Vec<Option<String>> = Vec::with_capacity(slot_count);
         for si in 0..slot_count {
+            let slot0_fallback = slots_vec.first().and_then(|s| s.clone());
             let candidate = overrides
                 .get(si)
                 .cloned()
@@ -1692,6 +1801,7 @@ fn build_fighter_entry(
                 })
                 .filter(|p| skin_mat_paths.contains(p))
                 .map(|p| format!("{p}?ctx=skin"))
+                .or(slot0_fallback)
                 .or_else(|| fallback_skin_draw.clone());
             slots_vec.push(candidate);
         }
