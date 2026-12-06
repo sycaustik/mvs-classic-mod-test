@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::{IndexMap, IndexSet};
-use mvs_data::fighter::{LookMeshes, SkinLook, SkinLookAudio, SubMesh};
+use mvs_data::fighter::{LookMeshes, Section, Segment, SkinLook, SkinLookAudio, Slot, SubMesh};
 use mvs_data::{CharData, CustomCharMeta};
 use mvs_iostore::assets::anim::read_anim_sequence;
 use mvs_iostore::assets::material::read_material_instance;
 use mvs_iostore::assets::mesh::{MeshReadOptions, read_skeletal_mesh};
-use mvs_iostore::assets::skeleton::read_skeleton;
+use mvs_iostore::assets::skeleton::{UeReferenceSkeleton, read_skeleton};
 use mvs_iostore::assets::texture::read_texture;
 use mvs_iostore::assets::{UeMaterialInstance, UeSkeletalMesh};
 use mvs_iostore::props::{UeValue, read_export_object};
@@ -187,6 +187,21 @@ struct ConvertedAnimMeta {
     length: f64,
 }
 
+#[derive(Clone, Debug)]
+struct DecodedMontage {
+    asset_name: String,
+    length: f64,
+    rate_scale: f64,
+    segments: Vec<Segment>,
+    sections: Vec<Section>,
+}
+
+#[derive(Clone, Debug)]
+struct DecodedBranchGroup {
+    asset_name: String,
+    summary: String,
+}
+
 /// Converts a Relaunch character matching `char_filter` from `relaunch_dir` and installs it into `<store_dir>/chars/`.
 pub fn install_relaunch_character(
     relaunch_dir: &Path,
@@ -246,10 +261,14 @@ pub fn install_relaunch_character(
     let mut textures: IndexMap<String, Vec<u8>> = IndexMap::new();
     let mut texture_infos: IndexMap<String, TextureInfo> = IndexMap::new();
     let mut skeletons: IndexMap<String, Vec<u8>> = IndexMap::new();
+    let mut primary_skeleton: Option<UeReferenceSkeleton> = None;
     let mut meshes: IndexMap<String, Vec<u8>> = IndexMap::new();
     let mut mesh_meta: IndexMap<String, UeSkeletalMesh> = IndexMap::new();
     let mut animations: IndexMap<String, Vec<u8>> = IndexMap::new();
     let mut anim_metas: Vec<ConvertedAnimMeta> = Vec::new();
+    let mut decoded_montages: Vec<DecodedMontage> = Vec::new();
+    let mut branch_groups: Vec<DecodedBranchGroup> = Vec::new();
+    let mut fad_probes: Vec<String> = Vec::new();
     let mut raw_materials: Vec<UeMaterialInstance> = Vec::new();
     let mut char_meta: Option<DecodedCharMeta> = None;
     let mut skins: Vec<DecodedSkinMeta> = Vec::new();
@@ -292,6 +311,9 @@ pub fn install_relaunch_character(
                         let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
                         match catch_res(|| encode_ue_skeleton(&obj_path, &sk)) {
                             Ok(bytes) => {
+                                if primary_skeleton.as_ref().is_none_or(|p| sk.bones.len() > p.bones.len()) {
+                                    primary_skeleton = Some(sk);
+                                }
                                 skeletons.insert(obj_path, bytes);
                             }
                             Err(e) => warnings.push(format!("{path}: Skeleton encode: {e}")),
@@ -336,6 +358,35 @@ pub fn install_relaunch_character(
                             Err(e) => warnings.push(format!("{path}: MVA3 encode: {e}")),
                         },
                         Err(e) => warnings.push(format!("{path}: AnimSequence: {e}")),
+                    }
+                }
+                "AnimMontage" => {
+                    if let Ok(obj) = catch_res(|| read_export_object(&raw, exp.index, &cx)) {
+                        let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
+                        if let Some(m) = parse_ue_montage(&obj_path, &obj.props) {
+                            decoded_montages.push(m);
+                        }
+                    }
+                }
+                "PfgBranchGroup" => {
+                    if let Ok(obj) = catch_res(|| read_export_object(&raw, exp.index, &cx)) {
+                        let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
+                        branch_groups.push(summarize_branch_group(&obj_path, &obj.props));
+                    }
+                }
+                "PfgFixedAnimDataAsset" => {
+                    if fad_probes.len() < 4 {
+                        let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
+                        let name = asset_short(&obj_path);
+                        match catch_res(|| read_export_object(&raw, exp.index, &cx)) {
+                            Ok(obj) => {
+                                let keys: Vec<&str> = obj.props.keys().map(String::as_str).collect();
+                                fad_probes.push(format!("{name}: OK props={keys:?}"));
+                            }
+                            Err(e) => {
+                                fad_probes.push(format!("{name}: ERR {e}"));
+                            }
+                        }
                     }
                 }
                 "MaterialInstanceConstant" => match catch_res(|| read_material_instance(&raw, exp.index, &cx)) {
@@ -455,7 +506,17 @@ pub fn install_relaunch_character(
         .map_err(|e| format!("read donor gamedata Char/{donor_char}: {e}"))?;
     let mut char_data: CharData =
         mvs_data::decode(&donor_bytes).map_err(|e| format!("decode donor CharData {donor_char}: {e}"))?;
-    patch_char_data(&mut char_data, &char_key, donor_char, &default_body_mesh, &skins, &mesh_meta, &anim_metas);
+    patch_char_data(
+        &mut char_data,
+        &char_key,
+        donor_char,
+        &default_body_mesh,
+        &skins,
+        primary_skeleton.as_ref(),
+        &mesh_meta,
+        &anim_metas,
+        &decoded_montages,
+    );
 
     // 2. Build /Fighter/<key>.<key> draws JSON.
     let fighter_json = build_fighter_entry(&char_key, &skins, &primary_body_mesh_for, &mesh_meta, &skin_mat_paths)?;
@@ -565,6 +626,23 @@ pub fn install_relaunch_character(
         for w in warnings.iter().take(10) {
             let _ = writeln!(log, "  {w}");
         }
+    }
+    let _ = writeln!(
+        log,
+        "\n--- MOVESET DIAGNOSTICS (montages={}, branch_groups={}, fad_probes={}) ---",
+        decoded_montages.len(),
+        branch_groups.len(),
+        fad_probes.len()
+    );
+    for bg in branch_groups.iter().take(12) {
+        let _ = writeln!(log, "  BG {}: {}", bg.asset_name, bg.summary);
+    }
+    for m in decoded_montages.iter().take(30) {
+        let segs: Vec<&str> = m.segments.iter().map(|s| s.anim.as_str()).collect();
+        let _ = writeln!(log, "  MTG {} (len={:.3}s): {:?}", m.asset_name, m.length, segs);
+    }
+    for f in &fad_probes {
+        let _ = writeln!(log, "  FAD {f}");
     }
     let _ = writeln!(log, "\nLaunch MVS Classic and pick {:?} in Lab or Local Play!", cmeta.display_name);
     Ok(log)
@@ -824,14 +902,31 @@ fn parse_skin_meta(object_path: &str, props: &IndexMap<String, UeValue>) -> Deco
     }
 }
 
+fn is_visible_submesh(key: &str, mesh_path: &str, mesh_meta: &IndexMap<String, UeSkeletalMesh>) -> bool {
+    let kl = key.to_ascii_lowercase();
+    let pl = mesh_path.to_ascii_lowercase();
+    if kl == "body"
+        || kl.contains("bat")
+        || kl.contains("core")
+        || kl.contains("transform")
+        || pl.contains("_b_skelmesh")
+    {
+        return false;
+    }
+    mesh_meta.get(mesh_path).is_some_and(|m| m.ref_skeleton.bones.len() > 100 && !m.lods.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn patch_char_data(
     cd: &mut CharData,
     char_key: &str,
     donor_char: &str,
     default_body_mesh: &str,
     skins: &[DecodedSkinMeta],
+    primary_skeleton: Option<&UeReferenceSkeleton>,
     mesh_meta: &IndexMap<String, UeSkeletalMesh>,
     anim_metas: &[ConvertedAnimMeta],
+    decoded_montages: &[DecodedMontage],
 ) {
     cd.key = char_key.to_owned();
     cd.custom = Some(CustomCharMeta {
@@ -840,12 +935,56 @@ fn patch_char_data(
         source: Some("relaunch".into()),
     });
 
+    // Rebuild skeleton metadata from the Relaunch character's own skeleton so donor virtual_bones,
+    // sockets, and mismatched mirror maps never distort bone poses.
+    cd.fighter.skeleton.sockets.clear();
+    cd.fighter.skeleton.virtual_bones = None;
+    cd.fighter.skeleton.flip = None;
+    cd.fighter.skeleton.mirror_node = None;
+    cd.fighter.skeleton.mirror.clear();
+    if let Some(sk) = primary_skeleton {
+        let bone_set: IndexSet<&str> = sk.bones.iter().map(String::as_str).collect();
+        for b in &sk.bones {
+            if let Some(r) = b.contains("_L_").then(|| b.replacen("_L_", "_R_", 1))
+                && bone_set.contains(r.as_str())
+            {
+                cd.fighter.skeleton.mirror.insert(b.clone(), r.clone());
+                cd.fighter.skeleton.mirror.insert(r, b.clone());
+            }
+        }
+    }
+
+    // Clear donor-specific AnimBP blend spaces / bone-modify nodes that target donor bone indices.
+    cd.fighter.anim_nodes = None;
+    cd.fighter.anim_set_blend = None;
+    cd.fighter.fall_space = None;
+    cd.fighter.wall_spaces = None;
+    cd.fighter.seq_notifies = None;
+    cd.def.anim.fall_space = None;
+    cd.def.anim.wall_spaces = None;
+    cd.def.anim.composites.clear();
+    cd.def.seq_notifies.clear();
+
     let def_skin = &skins[0];
     let body_name = asset_short(default_body_mesh).to_owned();
     cd.fighter.skin.name = def_skin.asset_name.clone();
     cd.fighter.skin.mesh = body_name.clone();
     cd.fighter.skin.sub_meshes.clear();
     cd.fighter.skin.prop_meshes = None;
+    cd.def.sub_meshes.clear();
+    cd.def.sub_hidden.clear();
+
+    for (sub_key, (sub_path, _)) in &def_skin.sub_meshes {
+        if is_visible_submesh(sub_key, sub_path, mesh_meta) {
+            cd.fighter.skin.sub_meshes.push(SubMesh {
+                key: sub_key.clone(),
+                mesh: asset_short(sub_path).to_owned(),
+                path: Some(sub_path.clone()),
+                tags: Vec::new(),
+            });
+            cd.def.sub_meshes.push(sub_key.clone());
+        }
+    }
 
     // Register all converted meshes in paths.meshes so mvs-view resolves them cleanly.
     cd.fighter.paths.meshes.clear();
@@ -854,8 +993,8 @@ fn patch_char_data(
     }
     cd.fighter.paths.meshes.insert(body_name, default_body_mesh.to_owned());
 
-    // Remap every animation clip in paths.clips to Marceline's best-matching converted MVA3 sequence so her 545-bone
-    // skeleton never samples the donor's 400-bone animations.
+    // Remap every animation clip in paths.clips to the Relaunch character's best-matching converted MVA3 sequence
+    // so her skeleton never samples the donor's animations.
     if !anim_metas.is_empty() {
         let fallback_idle = pick_best_anim(anim_metas, "idle");
         for (clip_name, clip_path) in cd.fighter.paths.clips.iter_mut() {
@@ -865,9 +1004,51 @@ fn patch_char_data(
                 |a| a.object_path.clone(),
             );
         }
-        // Also insert Marceline's own animation short names directly.
         for a in anim_metas {
             cd.fighter.paths.clips.insert(a.asset_name.clone(), a.object_path.clone());
+        }
+    }
+
+    // Re-bind donor montages' slot segments and durations to the Relaunch character's own AnimMontages
+    // (scaling notify timestamps proportionally so hitboxes & cancels stay synced to her real animations).
+    if !decoded_montages.is_empty() {
+        let valid_clips: IndexSet<&str> = anim_metas.iter().map(|a| a.asset_name.as_str()).collect();
+        for (mname, mtg) in cd.fighter.montages.iter_mut() {
+            let Some(src) = pick_best_montage(decoded_montages, mname) else { continue };
+            let usable_segs: Vec<Segment> =
+                src.segments.iter().filter(|s| valid_clips.contains(s.anim.as_str())).cloned().collect();
+            if usable_segs.is_empty() {
+                continue;
+            }
+            let old_len = mtg.length.max(0.05);
+            let new_len = src.length.max(0.1);
+            let scale = new_len / old_len;
+            mtg.length = new_len;
+            mtg.rate_scale = src.rate_scale;
+            if let Some(slot) = mtg.slots.first_mut() {
+                slot.segments = usable_segs;
+            } else {
+                mtg.slots.push(Slot {
+                    slot: "DefaultSlot".into(),
+                    segments: usable_segs,
+                    empty_segments: None,
+                    additive: None,
+                });
+            }
+            // Keep first section at 0.0 and clamp any extra sections inside new_len.
+            if mtg.sections.is_empty() && !src.sections.is_empty() {
+                mtg.sections.clone_from(&src.sections);
+            } else {
+                for sec in &mut mtg.sections {
+                    sec.t = (sec.t * scale).min((new_len - 0.01).max(0.0));
+                }
+            }
+            for n in &mut mtg.notifies {
+                n.t = (n.t * scale).min((new_len - 0.01).max(0.0));
+                if n.dur > 0.0 {
+                    n.dur = (n.dur * scale).min((new_len - n.t).max(0.01));
+                }
+            }
         }
     }
 
@@ -910,20 +1091,37 @@ fn build_fighter_entry(
     let mut skin_slots: IndexMap<String, IndexMap<String, SkinMesh>> = IndexMap::new();
     let fallback_skin_draw = skin_mat_paths.first().map(|p| format!("{p}?ctx=skin"));
 
+    let make_skin_mesh = |mesh_path: &str, overrides: &[String]| -> SkinMesh {
+        let slot_count = mesh_meta.get(mesh_path).map_or(1, |m| m.materials.len().max(1));
+        let mut slots_vec: Vec<Option<String>> = Vec::with_capacity(slot_count);
+        for si in 0..slot_count {
+            let candidate = overrides
+                .get(si)
+                .cloned()
+                .or_else(|| {
+                    mesh_meta.get(mesh_path).and_then(|m| m.materials.get(si)).and_then(|sm| sm.material.clone())
+                })
+                .filter(|p| skin_mat_paths.contains(p))
+                .map(|p| format!("{p}?ctx=skin"))
+                .or_else(|| fallback_skin_draw.clone());
+            slots_vec.push(candidate);
+        }
+        SkinMesh {
+            skinned: vec![true; slot_count],
+            red: slots_vec.clone(),
+            blue: slots_vec.clone(),
+            local: slots_vec.clone(),
+            menu: slots_vec,
+            white_vertex_color: Some(true),
+        }
+    };
+
     for sk in skins {
         let Some(body_path) = primary_body_mesh_for(sk) else { continue };
         let body_name = asset_short(&body_path).to_owned();
-        looks.insert(
-            sk.asset_name.clone(),
-            LookMeshes {
-                mesh: body_name.clone(),
-                mesh_path: body_path.clone(),
-                sub_meshes: Vec::<SubMesh>::new(),
-                prop_meshes: None,
-            },
-        );
+        let mut look_subs = Vec::new();
+        let mut per_mesh = IndexMap::new();
 
-        let slot_count = mesh_meta.get(&body_path).map_or(1, |m| m.materials.len().max(1));
         let body_overrides = sk
             .sub_meshes
             .iter()
@@ -931,32 +1129,23 @@ fn build_fighter_entry(
             .map(|(_, (_, mats))| mats.as_slice())
             .filter(|m| !m.is_empty())
             .unwrap_or(&sk.materials);
+        per_mesh.insert(String::new(), make_skin_mesh(&body_path, body_overrides));
 
-        let mut slots_vec: Vec<Option<String>> = Vec::with_capacity(slot_count);
-        for si in 0..slot_count {
-            let candidate = body_overrides
-                .get(si)
-                .cloned()
-                .or_else(|| {
-                    mesh_meta.get(&body_path).and_then(|m| m.materials.get(si)).and_then(|sm| sm.material.clone())
-                })
-                .filter(|p| skin_mat_paths.contains(p))
-                .map(|p| format!("{p}?ctx=skin"))
-                .or_else(|| fallback_skin_draw.clone());
-            slots_vec.push(candidate);
+        for (sub_key, (sub_path, sub_mats)) in &sk.sub_meshes {
+            if is_visible_submesh(sub_key, sub_path, mesh_meta) {
+                look_subs.push(SubMesh {
+                    key: sub_key.clone(),
+                    mesh: asset_short(sub_path).to_owned(),
+                    path: Some(sub_path.clone()),
+                    tags: Vec::new(),
+                });
+                per_mesh.insert(sub_key.clone(), make_skin_mesh(sub_path, sub_mats));
+            }
         }
-        let skinned = vec![true; slot_count];
-        let mut per_mesh = IndexMap::new();
-        per_mesh.insert(
-            String::new(),
-            SkinMesh {
-                skinned,
-                red: slots_vec.clone(),
-                blue: slots_vec.clone(),
-                local: slots_vec.clone(),
-                menu: slots_vec,
-                white_vertex_color: Some(true),
-            },
+
+        looks.insert(
+            sk.asset_name.clone(),
+            LookMeshes { mesh: body_name, mesh_path: body_path, sub_meshes: look_subs, prop_meshes: None },
         );
         skin_slots.insert(sk.asset_name.clone(), per_mesh);
     }
@@ -1281,6 +1470,197 @@ fn build_ui_entries(
     }
 
     Ok(out)
+}
+
+fn ue_f64(v: Option<&UeValue>, default: f64) -> f64 {
+    match v {
+        Some(UeValue::Float(x)) if x.is_finite() => f64::from(*x),
+        Some(UeValue::Double(x)) if x.is_finite() => *x,
+        Some(UeValue::Int(x)) => *x as f64,
+        Some(UeValue::UInt(x)) => *x as f64,
+        _ => default,
+    }
+}
+
+fn parse_ue_montage(object_path: &str, props: &IndexMap<String, UeValue>) -> Option<DecodedMontage> {
+    let asset_name = asset_short(object_path).to_owned();
+    let rate_scale = ue_f64(props.get("RateScale"), 1.0).max(0.05);
+    let mut segments = Vec::new();
+    let mut max_end = 0.0_f64;
+
+    if let Some(tracks) = props.get("SlotAnimTracks").and_then(UeValue::as_array)
+        && let Some(first_track) = tracks.first().and_then(UeValue::as_struct)
+        && let Some(anim_track) = first_track.get("AnimTrack").and_then(UeValue::as_struct)
+        && let Some(segs) = anim_track.get("AnimSegments").and_then(UeValue::as_array)
+    {
+        for seg in segs.iter().filter_map(UeValue::as_struct) {
+            let Some(anim_ref) = seg.get("AnimReference").and_then(UeValue::as_object_path) else { continue };
+            let anim = asset_short(&anim_ref).to_owned();
+            let start = ue_f64(seg.get("StartPos"), 0.0).max(0.0);
+            let a0 = ue_f64(seg.get("AnimStartTime"), 0.0).max(0.0);
+            let a1 = ue_f64(seg.get("AnimEndTime"), 0.5).max(a0 + 0.01);
+            let rate = ue_f64(seg.get("AnimPlayRate"), 1.0).max(0.05);
+            let loops = ue_f64(seg.get("LoopingCount"), 1.0).max(1.0);
+            let end = start + ((a1 - a0) / rate) * loops;
+            max_end = max_end.max(end);
+            segments.push(Segment { anim, anim_type: "AnimSequence".into(), start, a0, a1, rate, loops });
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+
+    let length = ue_f64(props.get("SequenceLength"), max_end).max(max_end).max(0.1);
+    let mut sections = Vec::new();
+    if let Some(secs) = props.get("CompositeSections").and_then(UeValue::as_array) {
+        for sec in secs.iter().filter_map(UeValue::as_struct) {
+            let Some(name) = sec.get("SectionName").and_then(UeValue::as_str) else { continue };
+            let next = sec
+                .get("NextSectionName")
+                .and_then(UeValue::as_str)
+                .filter(|s| !s.is_empty() && *s != "None")
+                .map(str::to_owned);
+            let t = ue_f64(sec.get("SegmentBeginTime"), 0.0).clamp(0.0, length);
+            sections.push(Section { name: name.to_owned(), next, t });
+        }
+    }
+
+    Some(DecodedMontage { asset_name, length, rate_scale, segments, sections })
+}
+
+fn summarize_branch_group(object_path: &str, props: &IndexMap<String, UeValue>) -> DecodedBranchGroup {
+    let asset_name = asset_short(object_path).to_owned();
+    let mut parts = Vec::new();
+    if let Some(bgs) = props.get("BranchGroups").and_then(UeValue::as_array)
+        && !bgs.is_empty()
+    {
+        let names: Vec<String> =
+            bgs.iter().filter_map(UeValue::as_object_path).map(|p| asset_short(&p).to_owned()).collect();
+        parts.push(format!("sub={names:?}"));
+    }
+    if let Some(branches) = props.get("Branches").and_then(UeValue::as_array) {
+        let mut bs = Vec::new();
+        for b in branches.iter().filter_map(UeValue::as_struct).take(12) {
+            let btn = b.get("Button").or_else(|| b.get("RequiredButtonInput")).and_then(UeValue::as_str).unwrap_or("?");
+            let dir =
+                b.get("Direction").or_else(|| b.get("RequiredDirectionInput")).and_then(UeValue::as_str).unwrap_or("?");
+            let target = b
+                .get("Action")
+                .or_else(|| b.get("Attack"))
+                .or_else(|| b.get("Ability"))
+                .or_else(|| b.get("Montage"))
+                .and_then(UeValue::as_object_path)
+                .map(|p| asset_short(&p).to_owned())
+                .unwrap_or_else(|| "?".into());
+            bs.push(format!("{btn}/{dir}->{target}"));
+        }
+        parts.push(format!("branches({}): {}", branches.len(), bs.join(", ")));
+    }
+    if parts.is_empty() {
+        let keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        parts.push(format!("props={keys:?}"));
+    }
+    DecodedBranchGroup { asset_name, summary: parts.join("; ") }
+}
+
+fn pick_best_montage<'a>(montages: &'a [DecodedMontage], query: &str) -> Option<&'a DecodedMontage> {
+    let q = query.to_ascii_lowercase();
+    let want_air = q.contains("air");
+    let want_ground = q.contains("ground") || (!want_air && (q.contains("jab") || q.contains("dash")));
+    let want_special = q.contains("special")
+        || q.contains("sandwich")
+        || q.contains("rage")
+        || q.contains("super")
+        || q.contains("kick");
+    let want_up = q.contains("_up") || q.contains("up_") || q.ends_with("up") || q.contains("uppercut");
+    let want_down = q.contains("_down") || q.contains("down_") || q.ends_with("down") || q.contains("stomp");
+    let want_side = q.contains("side") || q.contains("forward") || q.contains("fwd");
+    let want_neutral = q.contains("neutral") || q.contains("jab");
+    let want_dodge = q.contains("dodge") || q.contains("evade");
+    let want_taunt = q.contains("taunt") || q.contains("emote");
+    let want_victory = q.contains("victory") || q.contains("win");
+    let want_defeat = q.contains("defeat") || q.contains("lose");
+    let want_intro = q.contains("intro");
+    let want_dash = q.contains("dash");
+
+    let mut best: Option<(i32, &'a DecodedMontage)> = None;
+    for m in montages {
+        let n = m.asset_name.to_ascii_lowercase();
+        if n.contains("bat") && !want_special {
+            continue;
+        }
+        let mut score = 0i32;
+        if want_dodge && (n.contains("dodge") || n.contains("evade")) {
+            score += 40;
+        }
+        if want_taunt && (n.contains("taunt") || n.contains("emote")) {
+            score += 40;
+        }
+        if want_victory && n.contains("victory") {
+            score += 40;
+        }
+        if want_defeat && n.contains("defeat") {
+            score += 40;
+        }
+        if want_intro && n.contains("intro") {
+            score += 40;
+        }
+        if want_dash && n.contains("dash") {
+            score += 30;
+        }
+
+        let is_air = n.contains("air");
+        let is_ground = n.contains("ground") || n.contains("gnd");
+        let is_special = n.contains("special") || n.contains("spec");
+        let is_attack = n.contains("attack") || n.contains("atk") || n.contains("jab") || n.contains("combo");
+
+        if want_air {
+            score += if is_air { 20 } else { -10 };
+        } else if want_ground {
+            score += if is_ground {
+                15
+            } else if is_air {
+                -10
+            } else {
+                0
+            };
+        }
+        if want_special {
+            score += if is_special {
+                25
+            } else if is_attack {
+                5
+            } else {
+                -10
+            };
+        } else if !want_dodge && !want_taunt && !want_victory && !want_defeat && !want_intro {
+            score += if is_attack && !is_special {
+                20
+            } else if is_special {
+                -5
+            } else {
+                0
+            };
+        }
+
+        if want_up && (n.contains("up")) {
+            score += 20;
+        }
+        if want_down && (n.contains("down")) {
+            score += 20;
+        }
+        if want_side && (n.contains("side") || n.contains("forward") || n.contains("fwd")) {
+            score += 20;
+        }
+        if want_neutral && (n.contains("neutral") || n.contains("jab") || n.contains("combo")) {
+            score += 20;
+        }
+
+        if score > 0 && best.is_none_or(|(bs, _)| score > bs) {
+            best = Some((score, m));
+        }
+    }
+    best.map(|(_, m)| m)
 }
 
 fn pick_best_anim<'a>(anims: &'a [ConvertedAnimMeta], query: &str) -> Option<&'a ConvertedAnimMeta> {

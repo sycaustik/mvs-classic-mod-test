@@ -223,8 +223,12 @@ pub(crate) fn read_unversioned_struct(
                 slots.len()
             )));
         };
-        let val =
-            if is_zero { zero_value(&prop.ty, usmap) } else { read_unversioned_value(r, &prop.ty, cx, depth + 1)? };
+        let val = if is_zero {
+            zero_value(&prop.ty, usmap)
+        } else {
+            read_unversioned_value(r, &prop.ty, cx, depth + 1)
+                .map_err(|e| IoStoreError::Format(format!("{struct_name}.{} ({:?}): {e}", prop.name, prop.ty)))?
+        };
         if prop.array_size > 1 {
             let entry = out
                 .entry(prop.name.clone())
