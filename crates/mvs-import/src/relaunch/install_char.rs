@@ -55,6 +55,80 @@ use crate::relaunch::ue5_combat::{
 use crate::run::run_id;
 use crate::run::store_lock::StoreLock;
 
+/// Rock Out! (Air Neutral Attack): the Charge window, then the Release section (the strum) and its play rate.
+const ROCK_OUT_CHARGE_T: f64 = 0.08;
+const ROCK_OUT_RELEASE_T: f64 = 0.54;
+const ROCK_OUT_RELEASE_LEN: f64 = 0.56;
+const ROCK_OUT_RELEASE_RATE: f64 = 1.25;
+
+/// Stake Throw (Air Neutral Special): where its Release sections start and the length of each. The Charge window
+/// (0.06..0.72) outlasts the 0.60 s Comp_HoldCharge pack so a full hold banks AtMaxCharge.
+const STAKE_RELEASE_T: f64 = 0.72;
+const STAKE_RELEASE_LEN: f64 = 0.42;
+
+/// Stake Throw's Release sections in montage order: (section, stakes, aimed down). The first is the one a release of
+/// the button jumps to (`MontageSectionOveride`); the picks below jump from it to the others.
+const STAKE_RELEASES: [(&str, usize, bool); 6] = [
+    ("Release", 1, false),
+    ("Release2", 2, false),
+    ("Release3", 3, false),
+    ("ReleaseDown", 1, true),
+    ("Release2Down", 2, true),
+    ("Release3Down", 3, true),
+];
+
+/// The picks at the start of `Release`, in check order (the first that passes jumps): (conditions, all of which must
+/// pass, and the section). The charge is the fighter's charge percent after the saved charge is applied.
+const STAKE_PICKS: &[(&[&str], &str)] = &[
+    (&["Charge100Percent_C", "DownStickCondition_C"], "Release3Down"),
+    (&["Charge100Percent_C"], "Release3"),
+    (&["ChargeOver50Percent_C", "DownStickCondition_C"], "Release2Down"),
+    (&["ChargeOver50Percent_C"], "Release2"),
+    (&["DownStickCondition_C"], "ReleaseDown"),
+];
+
+/// One stake of a Stake Throw section.
+struct StakeShot {
+    /// Spawn time into the section.
+    t: f64,
+    /// Spawn offset (forward, up), cm.
+    offset: (f64, f64),
+    /// Direction (forward, up).
+    dir: (f64, f64),
+    speed: f64,
+    max_speed: f64,
+}
+
+/// One Stake Throw section's stakes. Forward throws fan from level to 30 degrees down, down throws from 30 to 60.
+fn stake_shots(count: usize, down: bool) -> Vec<StakeShot> {
+    const LEVEL: (f64, f64) = (1.0, 0.0);
+    const D8: (f64, f64) = (0.990, -0.139);
+    const D15: (f64, f64) = (0.966, -0.259);
+    const D22: (f64, f64) = (0.927, -0.375);
+    const D30: (f64, f64) = (0.866, -0.5);
+    const D38: (f64, f64) = (0.788, -0.616);
+    const D45: (f64, f64) = (0.707, -0.707);
+    const D52: (f64, f64) = (0.616, -0.788);
+    const D60: (f64, f64) = (0.5, -0.866);
+    let dirs: &[(f64, f64)] = match (count, down) {
+        (1, false) => &[D15],
+        (2, false) => &[D8, D22],
+        (_, false) => &[LEVEL, D15, D30],
+        (1, true) => &[D45],
+        (2, true) => &[D38, D52],
+        (_, true) => &[D30, D45, D60],
+    };
+    const TIMES: [f64; 3] = [0.08, 0.13, 0.18];
+    const OFFSETS: [(f64, f64); 3] = [(58.0, 96.0), (54.0, 92.0), (48.0, 88.0)];
+    dirs.iter()
+        .enumerate()
+        .map(|(i, &d)| {
+            let spd = 1950.0 + 100.0 * i as f64;
+            StakeShot { t: TIMES[i], offset: OFFSETS[i], dir: d, speed: spd, max_speed: spd + 200.0 }
+        })
+        .collect()
+}
+
 const USAGE: &str = "import-relaunch-char <relaunch-dir> --char <filter> [options]
   --char <filter>     character folder/code filter in the relaunch install (e.g. C031 for Marceline)
   --key <roster-key>  override the custom roster key (default: derived from CharacterData.DisplayName)
@@ -2866,31 +2940,6 @@ fn patch_char_data(
             slot: None,
         }
     };
-    let make_launch_notify = |t: f64, dur: f64, vy_fwd: f64, vz_up: f64, charge_mult: f64| -> Notify {
-        let mut v = DataProps::new();
-        v.insert("X".into(), DataValue::Num(0.0));
-        v.insert("Y".into(), DataValue::Num(vy_fwd));
-        v.insert("Z".into(), DataValue::Num(vz_up));
-        let mut p = DataProps::new();
-        p.insert("LaunchDirection".into(), DataValue::Obj(v));
-        p.insert("XYOverride".into(), DataValue::Bool(vy_fwd.abs() > 1.0));
-        p.insert("ZOverride".into(), DataValue::Bool(vz_up.abs() > 1.0));
-        if charge_mult > 1.01 {
-            p.insert("ChargeMult".into(), DataValue::Num(charge_mult));
-        }
-        Notify {
-            cls: "AnimNotify_LaunchSelf_C".into(),
-            inst: None,
-            t,
-            dur,
-            state: true,
-            tick: NotifyTick::Queued,
-            track: 2,
-            p,
-            seq: None,
-            slot: None,
-        }
-    };
 
     #[allow(clippy::too_many_arguments)]
     let make_custom_hit = |max_len: f64,
@@ -3117,27 +3166,34 @@ fn patch_char_data(
                 raw_len = 1.60;
             }
         } else if is_rock_out {
-            // Air Neutral Attack ("Rock Out!"): Chargeable move playing BOTH real Charge + full Release clips!
+            // Air Neutral Attack ("Rock Out!"): a short Charge clip, then the strum of the Release clip played a little
+            // fast with its slow return-to-idle tail cut, so she is falling again ~0.3 s after the strum.
             let chg = find_valid_clip(&["_attack_air_special_neutral_charge"]);
             let rel = find_valid_clip(&["_attack_air_special_neutral_release"]);
             if let (Some((cc, cl)), Some((rc, rl))) = (chg, rel) {
-                let chg_end = 0.68;
-                let rel_dur = rl.clamp(0.88, 1.06);
-                let total_len = chg_end + rel_dur;
-                usable_segs = vec![make_seg(cc, 0.0, chg_end, cl), make_seg(rc, chg_end, rel_dur, rl)];
+                let total_len = ROCK_OUT_RELEASE_T + ROCK_OUT_RELEASE_LEN;
+                let rel_seg = Segment {
+                    anim: rc,
+                    anim_type: "AnimSequence".into(),
+                    start: ROCK_OUT_RELEASE_T,
+                    a0: 0.0,
+                    a1: (ROCK_OUT_RELEASE_LEN * ROCK_OUT_RELEASE_RATE).min(rl).max(0.05),
+                    rate: ROCK_OUT_RELEASE_RATE,
+                    loops: 1.0,
+                };
+                usable_segs = vec![make_seg(cc, 0.0, ROCK_OUT_RELEASE_T, cl), rel_seg];
                 forced_len = Some(total_len);
                 raw_len = total_len;
                 stitched_special = true;
-                custom_charge_window = Some((0.08, chg_end, 0.0));
-            } else {
-                custom_charge_window = Some((0.08, 0.46, 0.0));
             }
+            custom_charge_window = Some((ROCK_OUT_CHARGE_T, ROCK_OUT_RELEASE_T, 0.0));
         } else if is_stake_throw {
-            // Air Neutral Special ("Stake Throw"): Build-up/Charge animation (0.00..0.72) + crisp Throw & short
-            // follow-through animation (0.72..1.26) with saveable charge via Comp_HoldCharge!
-            let charge_end = 0.72;
-            let throw_dur = 0.54;
-            let total_len = charge_end + throw_dur;
+            // Air Neutral Special ("Stake Throw"): Build-up/Charge animation (0.00..0.72), then one Throw section per
+            // stake count and aim (`STAKE_RELEASES`), each the same short throw, with saveable charge via
+            // Comp_HoldCharge.
+            let charge_end = STAKE_RELEASE_T;
+            let throw_dur = STAKE_RELEASE_LEN;
+            let total_len = charge_end + throw_dur * STAKE_RELEASES.len() as f64;
             let buildup_clip = find_valid_clip(&[
                 "_attack_air_neutral_charge",
                 "_attack_air_neutral_intro",
@@ -3205,7 +3261,12 @@ fn patch_char_data(
                     bseg.a1 = tseg.a0;
                     bseg.rate = (tseg.a0 / charge_end).clamp(0.35, 1.5);
                 }
-                usable_segs = vec![bseg, tseg];
+                usable_segs = vec![bseg];
+                for k in 0..STAKE_RELEASES.len() {
+                    let mut s = tseg.clone();
+                    s.start = charge_end + throw_dur * k as f64;
+                    usable_segs.push(s);
+                }
                 forced_len = Some(total_len);
                 raw_len = total_len;
                 stitched_special = true;
@@ -3327,7 +3388,13 @@ fn patch_char_data(
         let s2_spans = map_clip_spans_to_montage(&usable_segs, &stake2_windows, new_len);
         let spk_spans = map_clip_spans_to_montage(&usable_segs, &speaker_windows, new_len);
 
-        let scale = new_len / old_len;
+        // Stake Throw's donor notifies fit its Default, Charge and first Release section, not the copies after it.
+        let scale = if is_stake_throw && stitched_special {
+            (STAKE_RELEASE_T + STAKE_RELEASE_LEN).min(new_len) / old_len
+        } else {
+            new_len / old_len
+        };
+        let is_stake_layout = is_stake_throw && stitched_special;
         mtg.length = new_len;
         mtg.rate_scale = if stitched_special { 1.0 } else { src.rate_scale };
         // Smooth blend-out back to idle/run/fall so finished attacks never snap instantaneously!
@@ -3479,7 +3546,11 @@ fn patch_char_data(
             // Stake Throw charge-saving via native Comp_HoldCharge:
             // - At Default (t=0.02): if a full charge was already saved earlier, jump straight to Release!
             // - During Charge: record elapsed charge into Comp_HoldCharge (saved on jump/dodge cancel!).
-            // - At Release: apply + consume saved Comp_HoldCharge!
+            // - At Release: apply + consume saved Comp_HoldCharge, then pick the Release section by the charge (1, 2
+            //   or 3 stakes) and the stick (down: aimed down).
+            // The hold, the consume and the picks are branching points so they run in time order inside one tick:
+            // the hold's end banks the charge before the consume reads it, and the first pick that passes jumps
+            // (the montage player stops at a jump), so the picks go from the most specific to the least.
             if is_stake_throw {
                 mtg.notifies.push(make_cond_section_jump_notify(
                     0.02,
@@ -3488,8 +3559,32 @@ fn patch_char_data(
                     "C023A_HoldChargeFull_Condition_C",
                     "Release",
                 ));
-                mtg.notifies.push(make_hold_charge_notify(charge_t, charge_dur, false, max_dmg, max_kb));
-                mtg.notifies.push(make_hold_charge_notify(release_t + 0.01, 0.06, true, max_dmg, max_kb));
+                let mut hold = make_hold_charge_notify(charge_t, charge_dur, false, max_dmg, max_kb);
+                hold.tick = NotifyTick::BranchingPoint;
+                mtg.notifies.push(hold);
+                let mut consume = make_hold_charge_notify(release_t + 0.002, 0.04, true, max_dmg, max_kb);
+                consume.tick = NotifyTick::BranchingPoint;
+                mtg.notifies.push(consume);
+                if is_stake_layout {
+                    for (k, &(name, _, _)) in STAKE_RELEASES.iter().enumerate().skip(1) {
+                        mtg.sections.push(Section {
+                            name: name.into(),
+                            next: None,
+                            t: release_t + STAKE_RELEASE_LEN * k as f64,
+                        });
+                    }
+                    let mut pt = release_t + 0.004;
+                    for &(conds, section) in STAKE_PICKS {
+                        let mut pick = make_cond_section_jump_notify(pt, 0.04, true, conds[0], section);
+                        pick.p.insert(
+                            "Conditions".into(),
+                            DataValue::Arr(conds.iter().map(|c| DataValue::Str((*c).into())).collect()),
+                        );
+                        pick.tick = NotifyTick::BranchingPoint;
+                        mtg.notifies.push(pick);
+                        pt += 0.002;
+                    }
+                }
             }
 
             let mut cp = DataProps::new();
@@ -3777,11 +3872,11 @@ fn patch_char_data(
                 mtg.notifies.push(make_camera_shake_notify(rel_t + 0.07, "CameraShakeMedium_C"));
             } else if is_rock_out {
                 // Chargeable Air Neutral Attack ("Rock Out!"): full Release double Bass Shockwave!
-                let rel_t = charge_release_t.unwrap_or(0.68);
+                let rel_t = charge_release_t.unwrap_or(ROCK_OUT_RELEASE_T);
                 let hit1 = make_custom_hit(
                     new_len,
-                    rel_t + 0.06,
-                    0.14,
+                    rel_t + 0.05,
+                    0.10,
                     4.0,
                     120.0,
                     0.15,
@@ -3799,8 +3894,8 @@ fn patch_char_data(
                 );
                 let hit2 = make_custom_hit(
                     new_len,
-                    rel_t + 0.22,
-                    0.20,
+                    rel_t + 0.17,
+                    0.14,
                     8.5,
                     1550.0,
                     16.0,
@@ -3925,17 +4020,27 @@ fn patch_char_data(
             mtg.notifies.push(make_move_cmd_notify(0.06, 0.40, 680.0, 0.0, true));
             move_count += 2;
         } else if is_stake_throw {
-            // "Stake Throw": Slight upward-back midair recoil pop right as the stakes release!
-            let rel_t = charge_release_t.unwrap_or(0.72);
-            mtg.notifies.push(make_gravity_notify(rel_t, 0.30, 0.55));
-            mtg.notifies.push(make_launch_notify(rel_t + 0.06, 0.05, -120.0, 520.0, 1.0));
-            move_count += 2;
-        } else if is_gnd_down_atk || is_rock_out {
-            // Clean stationary Ground Down Smash & Air Neutral Rock Out (slight low gravity during Air Charge).
-            if is_rock_out {
-                let rel_t = charge_release_t.unwrap_or(0.68);
-                mtg.notifies.push(make_gravity_notify(0.04, (rel_t + 0.32 - 0.04).max(0.20), 0.70));
+            // "Stake Throw": a slow fall while charging and a short hang as the stakes leave; no launch, so she
+            // keeps her drift and can act again right after the last stake.
+            let rel_t = charge_release_t.unwrap_or(STAKE_RELEASE_T);
+            if let Some(ct) = mtg.sections.iter().find(|s| s.name == "Charge").map(|s| s.t) {
+                mtg.notifies.push(make_gravity_notify(ct, (rel_t - ct).max(0.05), 0.45));
                 move_count += 1;
+            }
+            let n_sections = if is_stake_layout { STAKE_RELEASES.len() } else { 1 };
+            for k in 0..n_sections {
+                let s0 = rel_t + STAKE_RELEASE_LEN * k as f64 + 0.01;
+                mtg.notifies.push(make_gravity_notify(s0, 0.22, 0.60));
+                move_count += 1;
+            }
+        } else if is_gnd_down_atk || is_rock_out {
+            // Clean stationary Ground Down Smash & Air Neutral Rock Out (a slow fall while charging, a short hang
+            // through the strum).
+            if is_rock_out {
+                let rel_t = charge_release_t.unwrap_or(ROCK_OUT_RELEASE_T);
+                mtg.notifies.push(make_gravity_notify(0.04, (rel_t - 0.04).max(0.10), 0.55));
+                mtg.notifies.push(make_gravity_notify(rel_t, 0.24, 0.80));
+                move_count += 2;
             }
         } else {
             for mv in &src.combat.moves {
@@ -3971,11 +4076,11 @@ fn patch_char_data(
                 // Real heavy ground-pound landing weight (~0.34s after Land impact before standing up / canceling!).
                 (down_land_t + 0.34).min((new_len - 0.08).max(down_land_t + 0.10))
             } else if is_stake_throw {
-                let rel_t = charge_release_t.unwrap_or(0.72);
-                (rel_t + 0.26).min((new_len - 0.08).max(rel_t + 0.16))
+                // Unused: Stake Throw's cancel windows are per Release section (below).
+                new_len
             } else if is_rock_out {
-                let rel_t = charge_release_t.unwrap_or(0.68);
-                (rel_t + 0.50).min((new_len - 0.10).max(rel_t + 0.24))
+                let rel_t = charge_release_t.unwrap_or(ROCK_OUT_RELEASE_T);
+                (rel_t + 0.30).min((new_len - 0.10).max(rel_t + 0.20))
             } else if is_gnd_down_atk {
                 let rel_t = charge_release_t.unwrap_or(0.52);
                 (rel_t + 0.32).min((new_len - 0.08).max(rel_t + 0.18))
@@ -4031,6 +4136,43 @@ fn patch_char_data(
                     n.p.insert("CanBranchToEvade".into(), DataValue::Bool(true));
                     n.p.insert("Immediate".into(), DataValue::Bool(true));
                 }
+            }
+
+            // Stake Throw: a donor window after the charge would span every Release section (and open a later
+            // section before its throw), so each section gets its own: jump / dodge / attacks open 0.10 s after its
+            // last stake, with MovementStopAnim, to the section's end.
+            if is_stake_throw {
+                let rt = charge_release_t.unwrap_or(STAKE_RELEASE_T);
+                mtg.notifies.retain(|n| n.cls != "AnimNotify_BranchWindow_C" || n.t + n.dur <= rt + 0.02);
+                let n_sections = if is_stake_layout { STAKE_RELEASES.len() } else { 1 };
+                for (k, &(_, count, down)) in STAKE_RELEASES.iter().take(n_sections).enumerate() {
+                    let s0 = rt + STAKE_RELEASE_LEN * k as f64;
+                    let s1 = (s0 + STAKE_RELEASE_LEN).min(new_len);
+                    let last = stake_shots(count, down).last().map_or(0.08, |s| s.t);
+                    let rec = s0 + last + 0.10;
+                    let dur = (s1 - rec - 0.005).max(0.05);
+                    if let Some(ref bg) = default_branch_group {
+                        let mut bp = DataProps::new();
+                        bp.insert("BranchGroups".into(), DataValue::Arr(vec![DataValue::Str(bg.clone())]));
+                        bp.insert("CanBranchToJump".into(), DataValue::Bool(true));
+                        bp.insert("CanBranchToEvade".into(), DataValue::Bool(true));
+                        bp.insert("Immediate".into(), DataValue::Bool(true));
+                        mtg.notifies.push(Notify {
+                            cls: "AnimNotify_BranchWindow_C".into(),
+                            inst: None,
+                            t: rec,
+                            dur,
+                            state: true,
+                            tick: NotifyTick::Queued,
+                            track: 4,
+                            p: bp,
+                            seq: None,
+                            slot: None,
+                        });
+                    }
+                    mtg.notifies.push(make_movement_stop_notify(rec, dur));
+                }
+                has_recovery_cancel = true;
             }
 
             // Ground Side Attack ("Slash and Rock") Step 1 -> Step 2: buffered + immediate optional combo chain!
@@ -4186,7 +4328,7 @@ fn patch_char_data(
 
             // Emit AnimNotify_MovementStopAnim_C on the recovery tail so moving/dashing cancels cleanly right after
             // active frames while standing still lets the full follow-through animation blend smoothly back to idle!
-            if !is_gnd_neutral_special && new_len > recovery_t + 0.04 {
+            if !is_gnd_neutral_special && !is_stake_throw && new_len > recovery_t + 0.04 {
                 mtg.notifies.push(make_movement_stop_notify(recovery_t, new_len - recovery_t));
             }
         }
@@ -4310,19 +4452,37 @@ fn patch_char_data(
         }
         // Held Stakes: guarantee BOTH stakes stay visible across the full Ground Neutral Stake Spin (even if one UE5
         // prop curve was short/missing) and throughout Stake Throw's build-up until the 3rd stake leaves!
-        let stake_rel_end = charge_release_t.unwrap_or(0.72) + 0.20;
+        // Stake Throw: held from the start to the last stake of the first Release section, and in each later section
+        // (reached by a jump) from just after its start to its last stake.
+        let stake_rt = charge_release_t.unwrap_or(STAKE_RELEASE_T);
+        let stake_hold_spans: Vec<(f64, f64)> = if is_stake_throw {
+            let n_sections = if is_stake_layout { STAKE_RELEASES.len() } else { 1 };
+            STAKE_RELEASES
+                .iter()
+                .take(n_sections)
+                .enumerate()
+                .map(|(k, &(_, count, down))| {
+                    let s0 = stake_rt + STAKE_RELEASE_LEN * k as f64;
+                    let last = stake_shots(count, down).last().map_or(0.08, |s| s.t);
+                    let start = if k == 0 { 0.0 } else { s0 + 0.01 };
+                    (start, (s0 + last + 0.02 - start).min((new_len - 0.04 - start).max(0.05)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let gnd_stake_end = (l_hit + 0.22).clamp(0.45, (new_len - 0.14).max(0.45));
         let eff_s1_spans: Vec<(f64, f64)> = if is_gnd_neutral_atk {
             vec![(0.0, gnd_stake_end)]
         } else if is_stake_throw {
-            vec![(0.0, stake_rel_end.min((new_len - 0.04).max(0.10)))]
+            stake_hold_spans.clone()
         } else {
             s1_spans.clone()
         };
         let eff_s2_spans: Vec<(f64, f64)> = if is_gnd_neutral_atk {
             vec![(0.0, gnd_stake_end)]
         } else if is_stake_throw {
-            vec![(0.0, stake_rel_end.min((new_len - 0.04).max(0.10)))]
+            stake_hold_spans.clone()
         } else {
             s2_spans.clone()
         };
@@ -4350,14 +4510,20 @@ fn patch_char_data(
         let ue5_tornado_t = src.combat.spawns.first().map(|sp| sp.t * (new_len / src.length.max(0.1)));
         let tornado_t = ue5_tornado_t.unwrap_or(0.50).clamp(0.44, 0.58);
         if is_stake_throw {
-            let rel_t = charge_release_t.unwrap_or(0.72);
-            for &(dt_sp, off, dir, spd0, spd1) in &[
-                (0.08_f64, (58.0, 96.0), (0.82, -0.57), 1950.0, 2150.0),
-                (0.14_f64, (54.0, 92.0), (0.71, -0.71), 2050.0, 2250.0),
-                (0.20_f64, (48.0, 88.0), (0.57, -0.82), 2150.0, 2350.0),
-            ] {
-                mtg.notifies.push(build_spawner_notify("CustomProjectileA_C", rel_t + dt_sp, off, dir, spd0, spd1));
-                spawn_count += 1;
+            let n_sections = if is_stake_layout { STAKE_RELEASES.len() } else { 1 };
+            for (k, &(_, count, down)) in STAKE_RELEASES.iter().take(n_sections).enumerate() {
+                let s0 = stake_rt + STAKE_RELEASE_LEN * k as f64;
+                for sh in stake_shots(count, down) {
+                    mtg.notifies.push(build_spawner_notify(
+                        "CustomProjectileA_C",
+                        s0 + sh.t,
+                        sh.offset,
+                        sh.dir,
+                        sh.speed,
+                        sh.max_speed,
+                    ));
+                    spawn_count += 1;
+                }
             }
         } else if is_side_special && !is_air_slot {
             mtg.notifies.push(build_spawner_notify(
@@ -4441,30 +4607,22 @@ fn patch_char_data(
                 vfx_count += 1;
             }
         } else if is_rock_out {
-            let rel_t = charge_release_t.unwrap_or(0.68);
+            // One shockwave ring per strum, centred on her body, each played to its own end (KillOnNotifyEnd false:
+            // cut at 0.28 s it popped out half-grown); the second smaller, as in the Relaunch move-list video.
+            let rel_t = charge_release_t.unwrap_or(ROCK_OUT_RELEASE_T);
             if let Some(ref sw) = vfx.shockwave {
-                mtg.notifies.push(build_play_vfx_notify(
-                    sw,
-                    &com_vfx_bone,
-                    rel_t + 0.08,
-                    0.28,
-                    [0.0, 0.0, 0.0],
-                    1.20,
-                    true,
-                ));
-                vfx_count += 1;
-            }
-            if let Some(ref mn) = vfx.music_note {
-                mtg.notifies.push(build_play_vfx_notify(
-                    mn,
-                    &com_vfx_bone,
-                    rel_t + 0.06,
-                    0.36,
-                    [0.0, 0.0, 20.0],
-                    1.05,
-                    true,
-                ));
-                vfx_count += 1;
+                for &(dt, scale) in &[(0.05, 1.10), (0.17, 0.85)] {
+                    mtg.notifies.push(build_play_vfx_notify(
+                        sw,
+                        &com_vfx_bone,
+                        rel_t + dt,
+                        0.10,
+                        [0.0, 0.0, 0.0],
+                        scale,
+                        false,
+                    ));
+                    vfx_count += 1;
+                }
             }
         } else if is_side_special && !is_air_slot {
             if let Some(ref sw) = vfx.shockwave {
