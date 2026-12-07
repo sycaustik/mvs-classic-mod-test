@@ -224,6 +224,17 @@ impl SocketSkin {
         sample_clip(clips, c, &self.rig, &self.rest, t, &mut self.pose, root);
     }
 
+    /// Samples directly at the owner's active montage timeline position `pos` (in seconds), keeping separate-skeleton
+    /// form and held-weapon meshes frame-locked through charge holds, section jumps, and hitpause.
+    pub fn pose_at_montage_pos(&mut self, clips: &mut Clips, pos: f64, root: i32) {
+        let (c, t) = match &self.clip {
+            None => return,
+            Some(MeshClip::Montage(m)) => mesh_montage_at_pos(m, pos),
+            Some(MeshClip::Clip(c)) => (*c, pos.clamp(0.0, clips.clips[*c].anim.length)),
+        };
+        sample_clip(clips, c, &self.rig, &self.rest, t, &mut self.pose, root);
+    }
+
     /// The bones in the mesh's own space (three's matrix world under the instance root: the plain product).
     pub fn bones_cs(&self) -> Vec<Mat4> {
         let p = &self.pose;
@@ -241,6 +252,25 @@ impl SocketSkin {
         }
         out
     }
+}
+
+/// Evaluates the clip and clip time of a [`MeshMontage`] directly at an already-resolved montage timeline `pos`.
+pub fn mesh_montage_at_pos(mm: &MeshMontage, pos: f64) -> (usize, f64) {
+    let pos = pos.clamp(0.0, mm.length.max(0.0));
+    let mut g = &mm.segs[0];
+    for s in &mm.segs {
+        if pos >= s.start {
+            g = s;
+        }
+    }
+    let span = g.a1 - g.a0;
+    let local = (pos - g.start).max(0.0) * g.rate.abs();
+    let t = if span > 0.0 && local >= span && g.loops > 1.0 && local < span * g.loops {
+        local % span
+    } else {
+        local.min(span)
+    };
+    (g.clip, if g.rate < 0.0 { g.a1 - t } else { g.a0 + t })
 }
 
 /// `ownBoneLocal`: the matrix, under a view bone of world matrix `bone`, of what hangs on CharacterMesh0's bone of the
@@ -281,6 +311,25 @@ mod tests {
         assert_eq!(mesh_montage_at(&mm, 3.0, false), (0, 2.0));
         let (_, t) = mesh_montage_at(&mm, 3.0, true);
         assert!((t - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn direct_montage_pos_tracks_section_jumps_and_rates() {
+        let mm = MeshMontage {
+            segs: vec![
+                MeshSeg { clip: 10, start: 0.0, a0: 0.0, a1: 0.6, rate: 1.5, loops: 1.0 },
+                MeshSeg { clip: 20, start: 0.4, a0: 0.1, a1: 0.9, rate: 1.0, loops: 1.0 },
+            ],
+            sections: vec![(0.0, 1), (0.2, 2), (0.6, -1)],
+            length: 1.2,
+            rate_scale: 1.0,
+        };
+        let (c0, t0) = mesh_montage_at_pos(&mm, 0.2);
+        assert_eq!(c0, 10);
+        assert!((t0 - 0.3).abs() < 1e-9);
+        let (c, t) = mesh_montage_at_pos(&mm, 0.7);
+        assert_eq!(c, 20);
+        assert!((t - 0.4).abs() < 1e-9);
     }
 
     #[test]

@@ -2022,6 +2022,10 @@ fn place_montage_meshes(r: &mut Rec, w: &World, draws: &FighterDraws, meshes: &M
     let list = &fi.montages.montage_meshes;
     let data = &w.data.chars[&r.key].fighter;
     let anim_of = |a: Name| Some(w.names.str(a)).filter(|s| !s.is_empty());
+    let active_pos = |anim: Name| -> Option<f64> {
+        let m = fi.montages.montage.as_ref()?;
+        (m.montage.name == anim).then_some(m.pos)
+    };
     r.montage.retain(|m| list.iter().any(|e| e.mesh == m.name));
     for e in list {
         if let Some(mv) = r.montage.iter_mut().find(|m| m.name == e.mesh) {
@@ -2032,7 +2036,8 @@ fn place_montage_meshes(r: &mut Rec, w: &World, draws: &FighterDraws, meshes: &M
                 }
                 mv.anim = e.anim;
             }
-            pose_montage_mesh(&r.view, mv, f64::from(e.age) * STEP, e.looping, clips);
+            let synced = mv.lock_root.then(|| active_pos(mv.anim)).flatten();
+            pose_montage_mesh(&r.view, mv, f64::from(e.age) * STEP, synced, e.looping, clips);
             continue;
         }
         let name = w.names.str(e.mesh);
@@ -2074,7 +2079,8 @@ fn place_montage_meshes(r: &mut Rec, w: &World, draws: &FighterDraws, meshes: &M
             anim_start,
             lock_root,
         };
-        pose_montage_mesh(&r.view, &mut mv, f64::from(e.age) * STEP, e.looping, clips);
+        let synced = mv.lock_root.then(|| active_pos(mv.anim)).flatten();
+        pose_montage_mesh(&r.view, &mut mv, f64::from(e.age) * STEP, synced, e.looping, clips);
         r.montage.push(mv);
     }
 }
@@ -2083,13 +2089,24 @@ fn place_montage_meshes(r: &mut Rec, w: &World, draws: &FighterDraws, meshes: &M
 /// node, its holder's matrix (ownBoneLocal facing left: the attach parent follows a turn, the offset stays the spawn's).
 // Unverified: B of ownBoneLocal is the bone's world matrix of the tick's pose; a bone object of the view holds the pose
 // its last frame drew.
-fn pose_montage_mesh(view: &CharView, mv: &mut MontageView, age: f64, looped: bool, clips: &mut Clips) {
+fn pose_montage_mesh(
+    view: &CharView,
+    mv: &mut MontageView,
+    age: f64,
+    synced_pos: Option<f64>,
+    looped: bool,
+    clips: &mut Clips,
+) {
     if let Some(sk) = &mut mv.skin {
-        let t = mv.anim_start + age;
-        if mv.lock_root {
-            sk.pose_locked(clips, t, looped, sk.root());
+        if let Some(pos) = synced_pos {
+            sk.pose_at_montage_pos(clips, pos, sk.root());
         } else {
-            sk.pose_at(clips, t, looped);
+            let t = mv.anim_start + age;
+            if mv.lock_root {
+                sk.pose_locked(clips, t, looped, sk.root());
+            } else {
+                sk.pose_at(clips, t, looped);
+            }
         }
     }
     // (a bone the view lacks: the holder hangs on the model, whose matrix is then B)
@@ -2255,7 +2272,7 @@ pub(crate) fn preview_mesh_anim(
 pub(crate) fn preview_mesh_pose(r: &mut Rec, clips: &mut Clips, mesh: Name, age: f64, looped: bool) {
     let Rec { view, montage, .. } = r;
     if let Some(mv) = montage.iter_mut().find(|m| m.name == mesh) {
-        pose_montage_mesh(view, mv, age, looped, clips);
+        pose_montage_mesh(view, mv, age, None, looped, clips);
     }
 }
 
