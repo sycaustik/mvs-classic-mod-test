@@ -70,12 +70,25 @@ pub struct Ue5HitboxNotify {
     pub base_kb: f64,
     pub kb_scaling: f64,
     pub kb_dir: (f64, f64),
+    pub has_base_kb: bool,
+    pub has_kb_scale: bool,
+    pub has_kb_dir: bool,
     pub hitpause_frames: i32,
     pub hitstun_mult: f64,
     pub kbi_mult: f64,
     pub attack_decay_tag: Option<String>,
     pub vacuum: Option<Ue5Vacuum>,
     pub colliders: Vec<Ue5Collider>,
+    pub raw_keys: Vec<String>,
+}
+
+/// Slot metadata passed to [`build_hitframe_notify`] for move-aware knockback & Jab combo linking.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HitSlotHint<'a> {
+    pub is_air: bool,
+    pub is_special: bool,
+    pub combo_step: u8,
+    pub direction: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +153,25 @@ fn ue_num(v: Option<&UeValue>, default: f64) -> f64 {
     }
 }
 
+fn struct_get_ci<'a>(st: &'a IndexMap<String, UeValue>, names: &[&str]) -> Option<&'a UeValue> {
+    for n in names {
+        if let Some(v) = st.get(*n) {
+            return Some(v);
+        }
+    }
+    for n in names {
+        if let Some((_, v)) = st.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn norm_dir2(x: f64, y: f64) -> Option<(f64, f64)> {
+    let len = (x * x + y * y).sqrt();
+    if len.is_finite() && len > 1e-4 { Some((x / len, y / len)) } else { None }
+}
+
 /// Recursively extracts UE5 `FPfgCollider2D` / `PfgColliderSet` shapes from an inline property or external asset props.
 pub fn extract_colliders_from_value(
     v: &UeValue,
@@ -160,35 +192,39 @@ pub fn extract_colliders_from_value(
             }
         }
         UeValue::Struct(st) => {
-            let radius = fixed_point(st.get("Radius"))
-                .or_else(|| fixed_point(st.get("SphereRadius")))
-                .or_else(|| fixed_point(st.get("CapsuleRadius")));
-            let width = fixed_point(st.get("Width")).or_else(|| fixed_point(st.get("ExtentX")));
-            let height = fixed_point(st.get("Height"))
-                .or_else(|| fixed_point(st.get("HalfHeight")))
-                .or_else(|| fixed_point(st.get("CapsuleHalfHeight")))
-                .or_else(|| fixed_point(st.get("ExtentY")));
+            let radius = fixed_point(struct_get_ci(st, &["Radius", "SphereRadius", "CapsuleRadius", "InnerRadius"]))
+                .or_else(|| fixed_point(struct_get_ci(st, &["Diameter"])).map(|d| d * 0.5));
+            let ext_vec = fixed_vec2(struct_get_ci(
+                st,
+                &["Extents", "HalfExtents", "BoxExtents", "Size", "Dimensions", "HalfSize"],
+            ));
+            let width =
+                fixed_point(struct_get_ci(st, &["Width", "ExtentX", "BoxWidth"])).or_else(|| ext_vec.map(|e| e.0));
+            let height =
+                fixed_point(struct_get_ci(st, &["Height", "HalfHeight", "CapsuleHalfHeight", "ExtentY", "BoxHeight"]))
+                    .or_else(|| ext_vec.map(|e| e.1));
 
             if radius.is_some() || (width.is_some() && height.is_some()) {
                 let r = radius
-                    .unwrap_or_else(|| width.unwrap_or(50.0).max(height.unwrap_or(50.0)) * 0.5)
-                    .clamp(18.0, 160.0);
-                let hh = height.unwrap_or(r).clamp(r, 220.0);
+                    .unwrap_or_else(|| width.unwrap_or(42.0).max(height.unwrap_or(42.0)) * 0.5)
+                    .clamp(14.0, 115.0);
+                let hh = height.unwrap_or(r).clamp(r, 160.0);
                 let capsule = hh > r + 4.0;
-                let bone = st
-                    .get("BoneName")
-                    .or_else(|| st.get("SocketName"))
-                    .or_else(|| st.get("AttachBone"))
-                    .or_else(|| st.get("AttachSocket"))
-                    .and_then(UeValue::as_str)
-                    .filter(|s| !s.is_empty() && *s != "None")
-                    .map(str::to_owned);
-                let off_xy =
-                    fixed_vec2(st.get("Offset").or_else(|| st.get("RelativeLocation")).or_else(|| st.get("Center")))
-                        .unwrap_or((0.0, 0.0));
+                let bone = struct_get_ci(
+                    st,
+                    &["BoneName", "SocketName", "AttachBone", "AttachSocket", "Bone", "Socket", "AttachName"],
+                )
+                .and_then(UeValue::as_str)
+                .filter(|s| !s.is_empty() && *s != "None")
+                .map(str::to_owned);
+                let off_xy = fixed_vec2(struct_get_ci(
+                    st,
+                    &["Offset", "RelativeLocation", "Center", "Location", "Position", "Pivot"],
+                ))
+                .unwrap_or((0.0, 0.0));
                 out.push(Ue5Collider {
                     bone,
-                    offset: [off_xy.0.clamp(-250.0, 250.0), 0.0, off_xy.1.clamp(-250.0, 250.0)],
+                    offset: [off_xy.0.clamp(-220.0, 220.0), 0.0, off_xy.1.clamp(-220.0, 220.0)],
                     radius: r,
                     half_height: hh,
                     capsule,
@@ -242,75 +278,114 @@ pub fn decode_montage_combat_notifies(
 
         if cls_low.contains("hitbox") {
             let mut dmg = 6.0;
-            let mut base_kb = 1350.0;
-            let mut kb_scale = 14.0;
-            let mut kb_dir = (0.85, 0.55);
-            let mut hp_frames = 8i32;
+            let mut base_kb = 1150.0;
+            let mut kb_scale = 11.0;
+            let mut kb_dir = (0.88, 0.47);
+            let mut has_base_kb = false;
+            let mut has_kb_scale = false;
+            let mut has_kb_dir = false;
+            let mut hp_frames = 7i32;
             let mut hitstun_mult = 1.0;
             let mut kbi_mult = 1.0;
             let mut decay_tag = None;
             let mut vacuum = None;
             let mut colliders = Vec::new();
+            let mut raw_keys = Vec::new();
 
             if let Some(ip) = ip {
-                if let Some(hd) = ip.get("HitboxData").and_then(UeValue::as_struct) {
-                    if let Some(d) = fixed_point(hd.get("Damage"))
-                        && (0.5..=60.0).contains(&d)
-                    {
-                        dmg = d;
-                    }
-                    if let Some(kb) = fixed_point(hd.get("BaseKnockback"))
-                        && (0.0..=10_000.0).contains(&kb)
-                    {
-                        base_kb = kb;
-                    }
-                    if let Some(ks) = fixed_point(hd.get("KnockbackScaling"))
-                        && (0.0..=120.0).contains(&ks)
-                    {
-                        kb_scale = ks;
-                    }
-                    if let Some((kx, ky)) = fixed_vec2(hd.get("KnockbackDirection"))
-                        && (kx.abs() + ky.abs() > 0.001)
-                    {
-                        kb_dir = (kx.clamp(-2.0, 2.0), ky.clamp(-2.0, 2.0));
-                    }
-                    if let Some(UeValue::Int(f)) =
-                        hd.get("DefenderHitpauseFrames").or_else(|| hd.get("AttackerHitpauseFrames"))
-                    {
-                        hp_frames = (*f as i32).clamp(0, 30);
-                    }
-                    if let Some(hs) = fixed_point(hd.get("HitstunMultiplier"))
-                        && (0.1..=4.0).contains(&hs)
-                    {
-                        hitstun_mult = hs;
-                    }
-                    if let Some(kbi) = fixed_point(hd.get("KnockbackDirectionalInfluenceMultiplier"))
-                        && (0.0..=3.0).contains(&kbi)
-                    {
-                        kbi_mult = kbi;
-                    }
-                    decay_tag = hd
-                        .get("AttackDecayTag")
+                let hd = struct_get_ci(ip, &["HitboxData", "MvsHitboxData", "HitData", "AttackData", "DamageData"])
+                    .and_then(UeValue::as_struct)
+                    .unwrap_or(ip);
+                raw_keys = hd.keys().take(12).cloned().collect();
+
+                if let Some(d) = fixed_point(struct_get_ci(hd, &["Damage", "BaseDamage"]))
+                    && (0.5..=60.0).contains(&d)
+                {
+                    dmg = d;
+                }
+                if let Some(kb) = fixed_point(struct_get_ci(hd, &["BaseKnockback", "BaseKnockBack", "Knockback"]))
+                    && (0.0..=10_000.0).contains(&kb)
+                {
+                    base_kb = kb;
+                    has_base_kb = true;
+                }
+                if let Some(ks) =
+                    fixed_point(struct_get_ci(hd, &["KnockbackScaling", "KnockBackScaling", "ScalingKnockback"]))
+                    && (0.0..=120.0).contains(&ks)
+                {
+                    kb_scale = ks;
+                    has_kb_scale = true;
+                }
+                if let Some((kx, ky)) = fixed_vec2(struct_get_ci(
+                    hd,
+                    &[
+                        "KnockbackDirection",
+                        "KnockBackDirection",
+                        "KnockbackDirectionVector",
+                        "KnockBackDirectionVector",
+                    ],
+                )) && let Some(unit) = norm_dir2(kx, ky)
+                {
+                    kb_dir = unit;
+                    has_kb_dir = true;
+                } else if let Some(deg) = fixed_point(struct_get_ci(hd, &["KnockbackAngle", "Angle"]))
+                    && (-360.0..=360.0).contains(&deg)
+                {
+                    let rad = deg.to_radians();
+                    kb_dir = (rad.cos(), rad.sin());
+                    has_kb_dir = true;
+                }
+                if let Some(UeValue::Int(f)) = struct_get_ci(
+                    hd,
+                    &["DefenderHitpauseFrames", "AttackerHitpauseFrames", "HitpauseFrames", "HitPauseFrames"],
+                ) {
+                    hp_frames = (*f as i32).clamp(0, 24);
+                }
+                if let Some(hs) =
+                    fixed_point(struct_get_ci(hd, &["HitstunMultiplier", "HitStunMultiplier", "HitStunMult"]))
+                    && (0.1..=4.0).contains(&hs)
+                {
+                    hitstun_mult = hs;
+                }
+                if let Some(kbi) = fixed_point(struct_get_ci(
+                    hd,
+                    &["KnockbackDirectionalInfluenceMultiplier", "KBIMultiplier", "KBI_Multiplier"],
+                )) && (0.0..=3.0).contains(&kbi)
+                {
+                    kbi_mult = kbi;
+                }
+                decay_tag = struct_get_ci(hd, &["AttackDecayTag", "AttackDecayName"])
+                    .and_then(UeValue::as_str)
+                    .filter(|s| !s.is_empty() && *s != "None")
+                    .map(str::to_owned);
+                if let Some(vd) = struct_get_ci(hd, &["VacuumData", "VacuumInfo"]).and_then(UeValue::as_struct)
+                    && struct_get_ci(vd, &["bUseVauumKnockback", "bUseVacuumKnockback", "UseVacuumKnockBack"])
+                        .and_then(UeValue::as_bool)
+                        == Some(true)
+                {
+                    let socket = struct_get_ci(vd, &["VacuumSocket", "VacuumTargetSocket"])
                         .and_then(UeValue::as_str)
                         .filter(|s| !s.is_empty() && *s != "None")
-                        .map(str::to_owned);
-                    if let Some(vd) = hd.get("VacuumData").and_then(UeValue::as_struct)
-                        && vd
-                            .get("bUseVauumKnockback")
-                            .or_else(|| vd.get("bUseVacuumKnockback"))
-                            .and_then(UeValue::as_bool)
-                            == Some(true)
-                    {
-                        let socket =
-                            vd.get("VacuumSocket").and_then(UeValue::as_str).unwrap_or("fml_un_R_wrist").to_owned();
-                        let offset = fixed_vec2(vd.get("VacuumSocketOffset")).unwrap_or((80.0, 40.0));
-                        let vdur = fixed_point(vd.get("VacuumDuration")).unwrap_or(0.18).clamp(0.05, 0.5);
-                        let vstr = fixed_point(vd.get("VacuumStrengthAlpha")).unwrap_or(0.85).clamp(0.1, 1.0);
-                        vacuum = Some(Ue5Vacuum { socket, offset, duration: vdur, strength: vstr });
-                    }
+                        .unwrap_or("VacuumFront")
+                        .to_owned();
+                    let offset = fixed_vec2(struct_get_ci(vd, &["VacuumSocketOffset"])).unwrap_or((0.0, 0.0));
+                    let vdur = fixed_point(struct_get_ci(vd, &["VacuumDuration"])).unwrap_or(0.16).clamp(0.05, 0.45);
+                    let vstr = fixed_point(struct_get_ci(vd, &["VacuumStrengthAlpha"])).unwrap_or(0.80).clamp(0.1, 1.0);
+                    vacuum = Some(Ue5Vacuum { socket, offset, duration: vdur, strength: vstr });
                 }
-                if let Some(cs) = ip.get("ColliderSet") {
+
+                if let Some(cs) = struct_get_ci(
+                    ip,
+                    &["ColliderSet", "ColliderShapes", "Shapes", "Colliders", "HitboxShapes", "CollisionShapes"],
+                ) {
                     extract_colliders_from_value(cs, external_collider_sets, &mut colliders);
+                }
+                if colliders.is_empty() {
+                    for (k, val) in ip {
+                        if !k.eq_ignore_ascii_case("HitboxData") {
+                            extract_colliders_from_value(val, external_collider_sets, &mut colliders);
+                        }
+                    }
                 }
             }
 
@@ -321,44 +396,53 @@ pub fn decode_montage_combat_notifies(
                 base_kb,
                 kb_scaling: kb_scale,
                 kb_dir,
+                has_base_kb,
+                has_kb_scale,
+                has_kb_dir,
                 hitpause_frames: hp_frames,
                 hitstun_mult,
                 kbi_mult,
                 attack_decay_tag: decay_tag,
                 vacuum,
                 colliders,
+                raw_keys,
             });
         } else if cls_low.contains("distanceovertimemovecommand") || cls_low.contains("launchmovecommand") {
             let is_dot = cls_low.contains("distanceovertimemovecommand");
             let mut vec_xy = (0.0, 0.0);
+            let mut is_distance = is_dot;
             let mut stop_on_end = is_dot;
             if let Some(ip) = ip {
-                if let Some(lp) = ip.get("LaunchParameters").and_then(UeValue::as_struct) {
-                    if let Some(v) = fixed_vec2(
-                        lp.get("Distance")
-                            .or_else(|| lp.get("Velocity"))
-                            .or_else(|| lp.get("LaunchVelocity"))
-                            .or_else(|| lp.get("MoveVector"))
-                            .or_else(|| lp.get("Direction")),
-                    ) {
+                if let Some(lp) =
+                    struct_get_ci(ip, &["LaunchParameters", "MoveParameters"]).and_then(UeValue::as_struct)
+                {
+                    if let Some(v) = fixed_vec2(struct_get_ci(lp, &["Distance", "Displacement", "MoveVector"])) {
                         vec_xy = v;
+                        is_distance = true;
+                    } else if let Some(v) = fixed_vec2(struct_get_ci(lp, &["Velocity", "LaunchVelocity", "Direction"]))
+                    {
+                        vec_xy = v;
+                        is_distance = false;
                     } else {
-                        let speed = fixed_point(lp.get("Speed").or_else(|| lp.get("LaunchSpeed"))).unwrap_or(0.0);
+                        let speed = fixed_point(struct_get_ci(lp, &["Speed", "LaunchSpeed"])).unwrap_or(0.0);
                         if speed.abs() > 1.0 {
                             vec_xy = (speed, 0.0);
+                            is_distance = false;
                         }
                     }
                 }
-                if let Some(stop) = ip.get("EndMoveCommandOnNotifyEnd").and_then(UeValue::as_bool) {
+                if let Some(stop) = struct_get_ci(ip, &["EndMoveCommandOnNotifyEnd"]).and_then(UeValue::as_bool) {
                     stop_on_end = stop;
                 }
             }
             if vec_xy.0.abs() > 1.0 || vec_xy.1.abs() > 1.0 {
-                // Convert DistanceOverTime displacement (cm over `dur`) into cm/s velocity if small, clamp safely.
-                let (vx, vy) = if is_dot && vec_xy.0.abs() < 600.0 && vec_xy.1.abs() < 600.0 && dur > 0.03 {
-                    ((vec_xy.0 / dur).clamp(-2200.0, 2200.0), (vec_xy.1 / dur).clamp(-2200.0, 2200.0))
+                // `AnimNotify_MoveCommand_C`'s `MoveVector` is total displacement in cm (mvs-sim divides by `dur`!).
+                // Never divide a UE5 `Distance` by `dur` here; instead convert velocities by multiplying by `dur`.
+                let (vx, vy) = if is_dot {
+                    let (dx, dy) = if is_distance { vec_xy } else { (vec_xy.0 * dur, vec_xy.1 * dur) };
+                    (dx.clamp(-420.0, 420.0), dy.clamp(-420.0, 420.0))
                 } else {
-                    (vec_xy.0.clamp(-2200.0, 2200.0), vec_xy.1.clamp(-2200.0, 2200.0))
+                    (vec_xy.0.clamp(-2000.0, 2000.0), vec_xy.1.clamp(-2000.0, 2000.0))
                 };
                 out.moves.push(Ue5MoveNotify {
                     t: t0,
@@ -370,7 +454,8 @@ pub fn decode_montage_combat_notifies(
                 });
             }
         } else if cls_low.contains("gravitymovecommand") {
-            let grav = ip.and_then(|p| fixed_point(p.get("GravityOverride"))).unwrap_or(0.15).clamp(0.0, 3.0);
+            let grav =
+                ip.and_then(|p| fixed_point(struct_get_ci(p, &["GravityOverride"]))).unwrap_or(0.15).clamp(0.0, 3.0);
             out.moves.push(Ue5MoveNotify {
                 t: t0,
                 dur,
@@ -389,9 +474,13 @@ pub fn decode_montage_combat_notifies(
                 stop_on_end: true,
             });
         } else if cls_low.contains("chargeattack") {
-            let dmg_m = ip.and_then(|p| fixed_point(p.get("DamageMultiplier"))).unwrap_or(1.4).clamp(1.0, 2.5);
-            let kb_m = ip.and_then(|p| fixed_point(p.get("KnockbackMultiplier"))).unwrap_or(1.35).clamp(1.0, 2.5);
-            let btn = ip.and_then(|p| p.get("HoldingButton")).and_then(UeValue::as_str).unwrap_or("");
+            let dmg_m =
+                ip.and_then(|p| fixed_point(struct_get_ci(p, &["DamageMultiplier"]))).unwrap_or(1.4).clamp(1.0, 2.5);
+            let kb_m = ip
+                .and_then(|p| fixed_point(struct_get_ci(p, &["KnockbackMultiplier"])))
+                .unwrap_or(1.35)
+                .clamp(1.0, 2.5);
+            let btn = ip.and_then(|p| struct_get_ci(p, &["HoldingButton"])).and_then(UeValue::as_str).unwrap_or("");
             out.charges.push(Ue5ChargeNotify {
                 t: t0,
                 dur,
@@ -404,13 +493,13 @@ pub fn decode_montage_combat_notifies(
             let mut offset_xy = (75.0, 105.0);
             let mut vel_xy = (1650.0, 0.0);
             if let Some(ip) = ip
-                && let Some(sd) = ip.get("SpawnerData").and_then(UeValue::as_struct)
+                && let Some(sd) = struct_get_ci(ip, &["SpawnerData"]).and_then(UeValue::as_struct)
             {
                 hint = format!("{sd:?}").chars().take(160).collect();
-                if let Some(off) = fixed_vec2(sd.get("Offset").or_else(|| sd.get("SpawnOffset"))) {
+                if let Some(off) = fixed_vec2(struct_get_ci(sd, &["Offset", "SpawnOffset"])) {
                     offset_xy = (off.0.clamp(-200.0, 200.0), off.1.clamp(-100.0, 220.0));
                 }
-                if let Some(vel) = fixed_vec2(sd.get("Velocity").or_else(|| sd.get("InitialVelocity")))
+                if let Some(vel) = fixed_vec2(struct_get_ci(sd, &["Velocity", "InitialVelocity"]))
                     && (vel.0.abs() + vel.1.abs() > 10.0)
                 {
                     vel_xy = (vel.0.clamp(-2600.0, 2600.0), vel.1.clamp(-2600.0, 2600.0));
@@ -425,41 +514,72 @@ pub fn decode_montage_combat_notifies(
     out
 }
 
-/// Chooses the best bone-tracked hitbox tags for a Marceline move when its `ColliderSet` didn't inline concrete bones.
+/// Chooses tight bone-tracked hitbox tags for a move when its `ColliderSet` didn't inline concrete colliders.
 pub fn choose_fallback_hitbox_tags(montage_name: &str, uses_guitar: bool) -> Vec<String> {
     let l = montage_name.to_ascii_lowercase();
     if uses_guitar {
-        if l.contains("_up") || l.contains("air_up") {
-            return vec!["GuitarHitBox".into(), "UpSweepHitBox".into()];
-        }
-        if l.contains("_down") || l.contains("air_down") {
-            return vec!["GuitarHitBox".into(), "DownSweepHitBox".into()];
-        }
-        if l.contains("neutral") || l.contains("spin") {
-            return vec!["GuitarHitBox".into(), "WideSpinHitBox".into()];
-        }
-        return vec!["GuitarHitBox".into(), "FrontSweepHitBox".into()];
+        // Track ONLY the two tight spheres on the Axe Bass shaft & blade (`GuitarHitBox`).
+        return vec!["GuitarHitBox".into()];
     }
-    if l.contains("air_neutral") || l.contains("special_up") {
-        vec!["WideSpinHitBox".into(), "BodyHitBox".into()]
+    if l.contains("air_neutral") {
+        vec!["WideSpinHitBox".into()]
     } else if l.contains("air_down") || l.contains("special_down") {
         vec!["DownSweepHitBox".into(), "RightFootHitBox".into(), "LeftFootHitBox".into()]
-    } else if l.contains("air_up") || l.contains("attack_up") {
+    } else if l.contains("air_up") || l.contains("attack_up") || l.contains("special_up") {
         vec!["UpSweepHitBox".into(), "RightHandHitBox".into(), "LeftHandHitBox".into()]
     } else if l.contains("combo") || l.contains("attack_neutral") || l.contains("air_forward") {
-        vec!["FrontSweepHitBox".into(), "RightHandHitBox".into(), "LeftHandHitBox".into()]
+        vec!["RightHandHitBox".into(), "LeftHandHitBox".into(), "FrontSweepHitBox".into()]
     } else {
         vec!["FrontSweepHitBox".into(), "BodyHitBox".into()]
     }
 }
 
+fn default_move_kb(montage_key: &str, slot: HitSlotHint<'_>) -> (f64, f64, (f64, f64), bool) {
+    let l = montage_key.to_ascii_lowercase();
+    let d = slot.direction.to_ascii_lowercase();
+    let is_jab_linker = !slot.is_air
+        && !slot.is_special
+        && (slot.combo_step == 1
+            || slot.combo_step == 2
+            || l.contains("combo_01")
+            || l.contains("combo_02")
+            || l.contains("combo1")
+            || l.contains("combo2"))
+        && !l.contains("combo_03")
+        && !l.contains("combo3");
+    if is_jab_linker {
+        return (380.0, 0.8, (0.96, 0.28), true);
+    }
+    let is_air_down = (slot.is_air && d.contains("down")) || l.contains("air_down") || l.contains("air_special_down");
+    if is_air_down {
+        return (1250.0, 14.0, (0.20, -0.98), false);
+    }
+    let is_up = d.contains("up") || l.contains("_up") || l.contains("air_up") || l.contains("special_up");
+    if is_up {
+        return (1350.0, 15.0, (0.18, 0.98), false);
+    }
+    let is_gnd_down = (!slot.is_air && d.contains("down")) || l.contains("attack_down") || l.contains("special_down");
+    if is_gnd_down {
+        return (1150.0, 12.0, (0.38, 0.92), false);
+    }
+    let is_neutral = d.contains("neutral") || l.contains("air_neutral") || l.contains("attack_neutral");
+    if is_neutral && !slot.is_special {
+        return (1050.0, 10.5, (0.76, 0.65), false);
+    }
+    if slot.is_special {
+        return (1400.0, 14.5, (0.88, 0.47), false);
+    }
+    (1280.0, 13.0, (0.88, 0.47), false)
+}
+
 /// Converts a decoded [`Ue5HitboxNotify`] into a native MVS Classic `AnimNotify_Hitframe_C` notify (and emits any
-/// concrete collider shapes into `extra_shapes` so they are baked into Marceline's `BoxIndex`).
+/// concrete collider shapes into `extra_shapes` so they are baked into the character's `BoxIndex`).
 pub fn build_hitframe_notify(
     montage_key: &str,
     hit_idx: usize,
     hb: &Ue5HitboxNotify,
     uses_guitar: bool,
+    slot: HitSlotHint<'_>,
     extra_shapes: &mut Vec<BakeShapeDef>,
 ) -> Notify {
     let mut tags = Vec::new();
@@ -485,17 +605,38 @@ pub fn build_hitframe_notify(
         tags = choose_fallback_hitbox_tags(montage_key, uses_guitar);
     }
 
+    let (def_bkb, def_kbs, def_dir, is_jab_linker) = default_move_kb(montage_key, slot);
+    let mut base_kb = if hb.has_base_kb { hb.base_kb } else { def_bkb };
+    let mut kb_scaling = if hb.has_kb_scale { hb.kb_scaling } else { def_kbs };
+    let kb_dir = if hb.has_kb_dir { hb.kb_dir } else { def_dir };
+    let mut hitstun_mult = hb.hitstun_mult;
+    let mut hp_frames = hb.hitpause_frames;
+    let mut vacuum = hb.vacuum.clone();
+
+    // Ensure Jab 1 & Jab 2 stay true combo linkers (low push, reliable vacuum toward VacuumFront) instead of
+    // launching the opponent out of Jab 2 / Jab 3 reach.
+    if is_jab_linker {
+        base_kb = base_kb.min(440.0);
+        kb_scaling = kb_scaling.min(1.5);
+        hitstun_mult = hitstun_mult.max(1.15);
+        hp_frames = hp_frames.clamp(3, 6);
+        if vacuum.is_none() {
+            vacuum =
+                Some(Ue5Vacuum { socket: "VacuumFront".into(), offset: (0.0, 0.0), duration: 0.14, strength: 0.72 });
+        }
+    }
+
     let mut p = DataProps::new();
     p.insert("Damage".into(), DataValue::Num(hb.damage));
-    p.insert("BaseKnockBack".into(), DataValue::Num(hb.base_kb));
-    p.insert("KnockBackScaling".into(), DataValue::Num(hb.kb_scaling));
+    p.insert("BaseKnockBack".into(), DataValue::Num(base_kb));
+    p.insert("KnockBackScaling".into(), DataValue::Num(kb_scaling));
     let mut dir_p = DataProps::new();
-    dir_p.insert("X".into(), DataValue::Num(hb.kb_dir.0));
-    dir_p.insert("Y".into(), DataValue::Num(hb.kb_dir.1));
+    dir_p.insert("X".into(), DataValue::Num(kb_dir.0));
+    dir_p.insert("Y".into(), DataValue::Num(kb_dir.1));
     p.insert("KnockBackDirection".into(), DataValue::Obj(dir_p));
-    p.insert("HitReaction".into(), DataValue::Num(if hb.base_kb >= 1500.0 { 2.0 } else { 1.0 }));
-    p.insert("HitPauseTime".into(), DataValue::Num(f64::from(hb.hitpause_frames) / 60.0));
-    p.insert("HitStunMult".into(), DataValue::Num(hb.hitstun_mult));
+    p.insert("HitReaction".into(), DataValue::Num(if base_kb >= 1450.0 { 2.0 } else { 1.0 }));
+    p.insert("HitPauseTime".into(), DataValue::Num(f64::from(hp_frames) / 60.0));
+    p.insert("HitStunMult".into(), DataValue::Num(hitstun_mult));
     p.insert("KBI_Multiplier".into(), DataValue::Num(hb.kbi_mult));
     p.insert("HitEachActorOnlyOnce".into(), DataValue::Bool(true));
     p.insert("ApplyHitPauseToDamageDealer".into(), DataValue::Bool(true));
@@ -504,7 +645,7 @@ pub fn build_hitframe_notify(
     if let Some(ref decay) = hb.attack_decay_tag {
         p.insert("AttackDecayName".into(), DataValue::Str(decay.clone()));
     }
-    if let Some(ref vac) = hb.vacuum {
+    if let Some(ref vac) = vacuum {
         p.insert("VacuumKnockback".into(), DataValue::Bool(true));
         let mut vp = DataProps::new();
         vp.insert("UseVacuumKnockBack".into(), DataValue::Bool(true));
@@ -534,18 +675,22 @@ pub fn build_hitframe_notify(
     }
 }
 
-/// Builds a fallback Marceline-tagged `AnimNotify_Hitframe_C` when an attack/special montage had no decoded UE5
+/// Builds a fallback move-aware `AnimNotify_Hitframe_C` when an attack/special montage had no decoded UE5
 /// `MvsHitboxSetAnimNotifyState`.
-pub fn build_default_hitframe_notify(montage_key: &str, t: f64, dur: f64, uses_guitar: bool) -> Notify {
-    let l = montage_key.to_ascii_lowercase();
-    let (damage, base_kb, kb_scaling, kb_dir) = if l.contains("air_down") || l.contains("special_down") {
-        (7.0, 1550.0, 18.0, (0.25, -0.95))
-    } else if l.contains("_up") || l.contains("air_up") {
-        (7.0, 1600.0, 18.0, (0.2, 0.95))
-    } else if l.contains("special") {
-        (8.0, 1650.0, 16.0, (0.95, 0.45))
+pub fn build_default_hitframe_notify(
+    montage_key: &str,
+    t: f64,
+    dur: f64,
+    uses_guitar: bool,
+    slot: HitSlotHint<'_>,
+) -> Notify {
+    let (base_kb, kb_scaling, kb_dir, is_jab) = default_move_kb(montage_key, slot);
+    let damage = if is_jab {
+        3.5
+    } else if slot.is_special {
+        7.5
     } else {
-        (6.0, 1350.0, 14.0, (0.9, 0.45))
+        6.0
     };
     let hb = Ue5HitboxNotify {
         t,
@@ -554,15 +699,19 @@ pub fn build_default_hitframe_notify(montage_key: &str, t: f64, dur: f64, uses_g
         base_kb,
         kb_scaling,
         kb_dir,
-        hitpause_frames: 8,
-        hitstun_mult: 1.0,
+        has_base_kb: true,
+        has_kb_scale: true,
+        has_kb_dir: true,
+        hitpause_frames: if is_jab { 4 } else { 7 },
+        hitstun_mult: if is_jab { 1.15 } else { 1.0 },
         kbi_mult: 1.0,
         attack_decay_tag: None,
         vacuum: None,
         colliders: Vec::new(),
+        raw_keys: Vec::new(),
     };
     let mut unused = Vec::new();
-    build_hitframe_notify(montage_key, 0, &hb, uses_guitar, &mut unused)
+    build_hitframe_notify(montage_key, 0, &hb, uses_guitar, slot, &mut unused)
 }
 
 /// Converts a decoded [`Ue5MoveNotify`] into a native MVS Classic movement notify.
@@ -722,5 +871,28 @@ mod tests {
         let (x, y) = fixed_vec2(Some(&UeValue::Struct(v))).unwrap();
         assert!((x - 1.0).abs() < 1e-6);
         assert!((y - 0.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn jab_combo_uses_light_vacuum_kb_and_down_air_spikes() {
+        let jab = build_default_hitframe_notify(
+            "C031_Attack_Combo_01_Montage",
+            0.1,
+            0.08,
+            false,
+            HitSlotHint { is_air: false, is_special: false, combo_step: 1, direction: "Forward" },
+        );
+        assert!(jab.p.get("BaseKnockBack").and_then(DataValue::as_f64).unwrap() <= 440.0);
+        assert_eq!(jab.p.get("VacuumKnockback").and_then(DataValue::as_bool), Some(true));
+
+        let dair = build_default_hitframe_notify(
+            "C031_Attack_Air_Down_Montage",
+            0.15,
+            0.08,
+            true,
+            HitSlotHint { is_air: true, is_special: false, combo_step: 1, direction: "Down" },
+        );
+        let dir = dair.p.get("KnockBackDirection").and_then(DataValue::as_obj).unwrap();
+        assert!(dir.get("Y").and_then(DataValue::as_f64).unwrap() < -0.9);
     }
 }

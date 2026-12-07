@@ -32,9 +32,15 @@ pub struct BakedBoxes {
     /// Per clip asset name: time intervals `(t_start, t_end)` where the weapon/guitar bone is actively held (not
     /// parked on the floor or scaled to zero).
     pub guitar_windows: IndexMap<String, Vec<(f64, f64)>>,
+    /// Per clip asset name: time intervals `(t_start, t_end)` where the rig transforms into Demon/Bat proportions
+    /// (stretched skeleton limbs/height, scaled bones, or explicit bat/demon curve).
+    pub demon_windows: IndexMap<String, Vec<(f64, f64)>>,
     pub guitar_bone: Option<String>,
     pub idle_guitar_pos: [f64; 3],
     pub idle_guitar_scale: f64,
+    pub idle_hand_dist: f64,
+    pub idle_body_height: f64,
+    pub idle_arm_span: f64,
 }
 
 type Quat = [f64; 4];
@@ -340,31 +346,31 @@ pub fn build_default_shapes(
             bone: &com,
             loc: [0.0, 0.0, 10.0],
             bone_space: false,
-            radius: 68.0,
+            radius: 48.0,
         },
         HitDef {
             name: "Hit_FrontSweep",
             tag: "FrontSweepHitBox",
             bone: &com,
-            loc: [76.0, 0.0, 10.0],
+            loc: [46.0, 0.0, 8.0],
             bone_space: false,
-            radius: 74.0,
+            radius: 42.0,
         },
         HitDef {
             name: "Hit_UpSweep",
             tag: "UpSweepHitBox",
             bone: &com,
-            loc: [16.0, 0.0, 92.0],
+            loc: [10.0, 0.0, 72.0],
             bone_space: false,
-            radius: 78.0,
+            radius: 48.0,
         },
         HitDef {
             name: "Hit_DownSweep",
             tag: "DownSweepHitBox",
             bone: &com,
-            loc: [20.0, 0.0, -70.0],
+            loc: [14.0, 0.0, -52.0],
             bone_space: false,
-            radius: 76.0,
+            radius: 48.0,
         },
         HitDef {
             name: "Hit_WideSpin",
@@ -372,7 +378,7 @@ pub fn build_default_shapes(
             bone: &com,
             loc: [0.0, 0.0, 8.0],
             bone_space: false,
-            radius: 106.0,
+            radius: 64.0,
         },
         HitDef {
             name: "Hit_RightHand",
@@ -380,7 +386,7 @@ pub fn build_default_shapes(
             bone: &r_wrist,
             loc: [0.0, 0.0, 0.0],
             bone_space: true,
-            radius: 54.0,
+            radius: 38.0,
         },
         HitDef {
             name: "Hit_LeftHand",
@@ -388,7 +394,7 @@ pub fn build_default_shapes(
             bone: &l_wrist,
             loc: [0.0, 0.0, 0.0],
             bone_space: true,
-            radius: 54.0,
+            radius: 38.0,
         },
         HitDef {
             name: "Hit_RightFoot",
@@ -396,7 +402,7 @@ pub fn build_default_shapes(
             bone: &r_ankle,
             loc: [0.0, 0.0, 0.0],
             bone_space: true,
-            radius: 54.0,
+            radius: 40.0,
         },
         HitDef {
             name: "Hit_LeftFoot",
@@ -404,7 +410,7 @@ pub fn build_default_shapes(
             bone: &l_ankle,
             loc: [0.0, 0.0, 0.0],
             bone_space: true,
-            radius: 54.0,
+            radius: 40.0,
         },
         HitDef {
             name: "Hit_GuitarMid",
@@ -412,7 +418,7 @@ pub fn build_default_shapes(
             bone: &g_bone,
             loc: guitar_offsets.0,
             bone_space: true,
-            radius: 64.0,
+            radius: 36.0,
         },
         HitDef {
             name: "Hit_GuitarBlade",
@@ -420,15 +426,15 @@ pub fn build_default_shapes(
             bone: &g_bone,
             loc: guitar_offsets.1,
             bone_space: true,
-            radius: 76.0,
+            radius: 46.0,
         },
         HitDef {
             name: "Hit_Head",
             tag: "HeadHitBox",
             bone: &head,
-            loc: [0.0, 0.0, 12.0],
+            loc: [0.0, 0.0, 10.0],
             bone_space: false,
-            radius: 54.0,
+            radius: 40.0,
         },
     ];
     for d in hit_defs {
@@ -454,6 +460,19 @@ pub fn build_default_shapes(
     }
 
     // 4. Sockets (for VacuumKnockback, projectile spawns, and VFX anchors).
+    // Include `socket:VacuumFront` directly in front of COM so Jab 1 / Jab 2 combo vacuum pulls cleanly into Jab 2 / 3.
+    out.push(BakeShapeDef {
+        name: "socket:VacuumFront".into(),
+        kind: BoxKind::Socket,
+        bone: com.clone(),
+        tags: Vec::new(),
+        loc: [62.0, 0.0, 8.0],
+        bone_space: false,
+        radius: 0.0,
+        half_height: 0.0,
+        capsule: false,
+        abs_scale: false,
+    });
     let mut socket_bones: Vec<String> = vec![r_wrist, l_wrist, head, com, g_bone];
     for s in extra_sockets {
         if !s.is_empty() && s != "None" && !socket_bones.iter().any(|b| b.eq_ignore_ascii_case(s)) {
@@ -503,6 +522,11 @@ pub fn bake_relaunch_boxes(
 
     let root_idx = find_bone_ci(&body_sk.bones, "Root").unwrap_or(0);
     let com_idx = find_bone_fuzzy(&body_sk.bones, &["fml_un_COM"], &["com"]);
+    let pelvis_idx = find_bone_fuzzy(&body_sk.bones, &["fml_un_C_pelvis", "pelvis"], &["pelvis", "hips"]);
+    let spine_idx = find_bone_fuzzy(&body_sk.bones, &["fml_un_C_spine_c", "fml_un_C_spine_b"], &["spine_c", "spine"]);
+    let head_idx = find_bone_fuzzy(&body_sk.bones, &["fml_un_C_head", "head"], &["c_head", "head"]);
+    let r_wrist_idx = find_bone_fuzzy(&body_sk.bones, &["fml_un_R_wrist", "hand_r"], &["r_wrist", "r_hand"]);
+    let l_wrist_idx = find_bone_fuzzy(&body_sk.bones, &["fml_un_L_wrist", "hand_l"], &["l_wrist", "l_hand"]);
     let guitar_idx = guitar_bone.and_then(|g| find_bone_ci(&body_sk.bones, g));
 
     let shape_bones: Vec<usize> =
@@ -510,11 +534,8 @@ pub fn bake_relaunch_boxes(
 
     let mut needed = shape_bones.clone();
     needed.push(root_idx);
-    if let Some(c) = com_idx {
-        needed.push(c);
-    }
-    if let Some(g) = guitar_idx {
-        needed.push(g);
+    for b in [com_idx, pelvis_idx, spine_idx, head_idx, r_wrist_idx, l_wrist_idx, guitar_idx].into_iter().flatten() {
+        needed.push(b);
     }
     let order = ancestor_chain(&body_sk.parents, needed);
 
@@ -655,11 +676,47 @@ pub fn bake_relaunch_boxes(
         }
     };
 
-    // Determine the idle baseline position and scale of the guitar bone (from `*_Nav_Idle`, else ref pose) so we can
-    // tell precisely when the Axe Bass is parked/hidden vs actively lifted into her hands.
+    let bone_dist = |wt: &[f64], a: usize, b: usize| -> f64 {
+        let dx = wt[a * 3] - wt[b * 3];
+        let dy = wt[a * 3 + 1] - wt[b * 3 + 1];
+        let dz = wt[a * 3 + 2] - wt[b * 3 + 2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+    let dist_to_hands = |wt: &[f64], gi: usize| -> f64 {
+        let mut best = f64::INFINITY;
+        for wi in [r_wrist_idx, l_wrist_idx].into_iter().flatten() {
+            best = best.min(bone_dist(wt, gi, wi));
+        }
+        best
+    };
+    let body_metrics = |wt: &[f64], ws: &[f64]| -> (f64, f64, f64) {
+        let height = match (pelvis_idx, head_idx) {
+            (Some(p), Some(h)) => bone_dist(wt, p, h),
+            _ => 0.0,
+        };
+        let arm_anchor = spine_idx.or(pelvis_idx);
+        let arm_span = match arm_anchor {
+            Some(a) => {
+                [r_wrist_idx, l_wrist_idx].into_iter().flatten().map(|w| bone_dist(wt, a, w)).fold(0.0_f64, f64::max)
+            }
+            None => 0.0,
+        };
+        let max_scale = [pelvis_idx, head_idx]
+            .into_iter()
+            .flatten()
+            .map(|b| ws[b * 3].abs().max(ws[b * 3 + 1].abs()).max(ws[b * 3 + 2].abs()))
+            .fold(1.0_f64, f64::max);
+        (height, arm_span, max_scale)
+    };
+
+    // Determine idle baselines (from `*_Nav_Idle`, else ref pose) so we can tell precisely when the Axe Bass is
+    // actively held vs parked AND when an animation stretches the skeleton into Demon/Bat Form proportions!
     let mut idle_guitar_pos = [0.0f64; 3];
     let mut idle_guitar_scale = 1.0f64;
-    if let Some(gi) = guitar_idx {
+    let mut idle_hand_dist = 0.0f64;
+    let mut idle_body_height: f64;
+    let mut idle_arm_span: f64;
+    {
         for b in 0..nb {
             let (b3, b4) = (b * 3, b * 4);
             for k in 0..3 {
@@ -671,8 +728,14 @@ pub fn bake_relaunch_boxes(
             }
         }
         eval_fk(&lt, &lr, &ls, &mut wt, &mut wr, &mut ws);
-        idle_guitar_pos = [wt[gi * 3], wt[gi * 3 + 1], wt[gi * 3 + 2]];
-        idle_guitar_scale = ws[gi * 3].abs().min(ws[gi * 3 + 1].abs()).min(ws[gi * 3 + 2].abs());
+        let (h0, a0, _) = body_metrics(&wt, &ws);
+        idle_body_height = h0;
+        idle_arm_span = a0;
+        if let Some(gi) = guitar_idx {
+            idle_guitar_pos = [wt[gi * 3], wt[gi * 3 + 1], wt[gi * 3 + 2]];
+            idle_guitar_scale = ws[gi * 3].abs().min(ws[gi * 3 + 1].abs()).min(ws[gi * 3 + 2].abs());
+            idle_hand_dist = dist_to_hands(&wt, gi);
+        }
 
         if let Some((_, idle_path)) =
             anim_clip_paths.iter().find(|(n, _)| n.to_ascii_lowercase().ends_with("_nav_idle"))
@@ -687,14 +750,25 @@ pub fn bake_relaunch_boxes(
             }
             sample_clip_pose(&mut clip, 0.0, &sk_ref_pad, &mut sk_out, sk_map, &mut lt, &mut lr, &mut ls);
             eval_fk(&lt, &lr, &ls, &mut wt, &mut wr, &mut ws);
-            idle_guitar_pos = [wt[gi * 3], wt[gi * 3 + 1], wt[gi * 3 + 2]];
-            idle_guitar_scale = ws[gi * 3].abs().min(ws[gi * 3 + 1].abs()).min(ws[gi * 3 + 2].abs());
+            let (h1, a1, _) = body_metrics(&wt, &ws);
+            if h1 > 10.0 {
+                idle_body_height = h1;
+            }
+            if a1 > 10.0 {
+                idle_arm_span = a1;
+            }
+            if let Some(gi) = guitar_idx {
+                idle_guitar_pos = [wt[gi * 3], wt[gi * 3 + 1], wt[gi * 3 + 2]];
+                idle_guitar_scale = ws[gi * 3].abs().min(ws[gi * 3 + 1].abs()).min(ws[gi * 3 + 2].abs());
+                idle_hand_dist = dist_to_hands(&wt, gi);
+            }
         }
     }
 
     let mut anims: IndexMap<String, BoxAnim> = IndexMap::new();
     let mut data: Vec<f32> = Vec::new();
     let mut guitar_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
+    let mut demon_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
 
     // Bake a clean single-frame rest fallback once in case any animation belongs to a different skeleton (e.g. Bat).
     let rest_offset = data.len() as u32;
@@ -752,7 +826,7 @@ pub fn bake_relaunch_boxes(
         let offset = data.len() as u32;
         data.reserve(nf * stride);
 
-        // Check whether the clip carries an explicit guitar/bass visibility curve.
+        // Check whether the clip carries an explicit guitar/bass or demon/bat visibility curve.
         let guitar_curve_name: Option<String> = clip
             .curve_names()
             .iter()
@@ -761,8 +835,17 @@ pub fn bake_relaunch_boxes(
                 l.contains("guitar") || l.contains("bass") || l.contains("axe")
             })
             .cloned();
+        let demon_curve_name: Option<String> = clip
+            .curve_names()
+            .iter()
+            .find(|c| {
+                let l = c.to_ascii_lowercase();
+                l.contains("bat") || l.contains("demon") || l.contains("monster") || l.contains("vamp")
+            })
+            .cloned();
 
         let mut active_frames = Vec::with_capacity(nf);
+        let mut demon_frames = Vec::with_capacity(nf);
         let mut row = vec![0f32; stride];
         for f in 0..nf {
             let t = if nf > 1 { (f as f64 / (nf - 1) as f64) * length } else { 0.0 };
@@ -795,40 +878,27 @@ pub fn bake_relaunch_boxes(
                 let dy = gy - idle_guitar_pos[1];
                 let dz = gz - idle_guitar_pos[2];
                 let dist_from_idle = (dx * dx + dy * dy + dz * dz).sqrt();
-                if idle_guitar_scale < 0.15 {
-                    gscale > 0.15
-                } else {
-                    gscale > 0.15 && gz > 20.0 && dist_from_idle > 12.0
-                }
+                let hand_dist = dist_to_hands(&wt, gi);
+                is_weapon_held(idle_guitar_scale, idle_hand_dist, gscale, gz, dist_from_idle, hand_dist)
             } else {
                 false
             };
             active_frames.push((t, is_guitar_active));
+
+            let (fh, fa, fscale) = body_metrics(&wt, &ws);
+            let demon_curve_on =
+                demon_curve_name.as_deref().is_some_and(|cn| clip.curve(cn, t + 1e-6).unwrap_or(0.0) > 0.5);
+            let is_demon = demon_curve_on || is_demon_frame(idle_body_height, idle_arm_span, fh, fa, fscale);
+            demon_frames.push((t, is_demon));
         }
 
-        // Collapse active guitar frames into clean `(t_start, t_end)` intervals.
-        let mut spans: Vec<(f64, f64)> = Vec::new();
-        let mut cur_start: Option<f64> = None;
-        for (i, &(t, on)) in active_frames.iter().enumerate() {
-            match (cur_start, on) {
-                (None, true) => cur_start = Some(t),
-                (Some(s), false) => {
-                    let end = active_frames.get(i.saturating_sub(1)).map_or(t, |&(pt, _)| pt);
-                    if end - s >= 0.03 {
-                        spans.push((s, end));
-                    }
-                    cur_start = None;
-                }
-                _ => {}
-            }
+        let g_spans = collapse_spans(&active_frames, length);
+        if !g_spans.is_empty() {
+            guitar_windows.insert(clip_name.clone(), g_spans);
         }
-        if let Some(s) = cur_start
-            && length - s >= 0.03
-        {
-            spans.push((s, length));
-        }
-        if !spans.is_empty() {
-            guitar_windows.insert(clip_name.clone(), spans);
+        let d_spans = collapse_spans(&demon_frames, length);
+        if !d_spans.is_empty() {
+            demon_windows.insert(clip_name.clone(), d_spans);
         }
 
         anims.insert(
@@ -854,9 +924,13 @@ pub fn bake_relaunch_boxes(
         index,
         data,
         guitar_windows,
+        demon_windows,
         guitar_bone: guitar_idx.map(|i| body_sk.bones[i].clone()),
         idle_guitar_pos,
         idle_guitar_scale,
+        idle_hand_dist,
+        idle_body_height,
+        idle_arm_span,
     }
 }
 
@@ -937,6 +1011,56 @@ fn pack_frame(
     }
 }
 
+fn collapse_spans(frames: &[(f64, bool)], length: f64) -> Vec<(f64, f64)> {
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    let mut cur_start: Option<f64> = None;
+    for (i, &(t, on)) in frames.iter().enumerate() {
+        match (cur_start, on) {
+            (None, true) => cur_start = Some(t),
+            (Some(s), false) => {
+                let end = frames.get(i.saturating_sub(1)).map_or(t, |&(pt, _)| pt);
+                if end - s >= 0.03 {
+                    spans.push((s, end));
+                }
+                cur_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = cur_start
+        && length - s >= 0.03
+    {
+        spans.push((s, length));
+    }
+    spans
+}
+
+fn is_demon_frame(idle_height: f64, idle_arm_span: f64, height: f64, arm_span: f64, max_scale: f64) -> bool {
+    let height_stretched = idle_height > 20.0 && height > idle_height * 1.32;
+    let arms_stretched = idle_arm_span > 20.0 && arm_span > idle_arm_span * 1.38;
+    let scaled_up = max_scale > 1.32;
+    height_stretched || arms_stretched || scaled_up
+}
+
+fn is_weapon_held(
+    idle_scale: f64,
+    idle_hand_dist: f64,
+    scale: f64,
+    z: f64,
+    dist_from_idle: f64,
+    hand_dist: f64,
+) -> bool {
+    if idle_scale < 0.15 {
+        scale > 0.15
+    } else if idle_hand_dist.is_finite() && idle_hand_dist > 110.0 {
+        // Weapon bone parks far from her hands at idle (e.g. z=286 cm above her head):
+        // show it ONLY when brought down into/near her hands!
+        scale > 0.15 && hand_dist < 95.0
+    } else {
+        scale > 0.15 && z > 20.0 && dist_from_idle > 12.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use mvs_iostore::assets::{
@@ -945,6 +1069,25 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn demon_frame_detects_stretched_proportions() {
+        assert!(!is_demon_frame(65.0, 55.0, 68.0, 60.0, 1.0));
+        assert!(is_demon_frame(65.0, 55.0, 95.0, 60.0, 1.0));
+        assert!(is_demon_frame(65.0, 55.0, 65.0, 85.0, 1.0));
+        assert!(is_demon_frame(65.0, 55.0, 65.0, 55.0, 1.5));
+    }
+
+    #[test]
+    fn weapon_held_detects_sky_parked_and_scaled_modes() {
+        // Sky-parked weapon bone (e.g. bass3 at z=286cm, 180cm from wrists at idle):
+        assert!(!is_weapon_held(1.0, 180.0, 1.0, 286.0, 40.0, 170.0));
+        assert!(is_weapon_held(1.0, 180.0, 1.0, 110.0, 175.0, 45.0));
+        assert!(!is_weapon_held(1.0, 180.0, 0.0, 110.0, 175.0, 45.0));
+        // Scale-hidden weapon bone at idle:
+        assert!(!is_weapon_held(0.0, 10.0, 0.01, 100.0, 50.0, 20.0));
+        assert!(is_weapon_held(0.0, 10.0, 1.0, 100.0, 50.0, 20.0));
+    }
 
     #[test]
     fn finds_most_weighted_non_root_bone() {

@@ -42,7 +42,21 @@ impl TextureInfo {
 /// Semantic parameter name groups for matching UE5 texture parameters onto Open Beta donor material slots when exact
 /// parameter names changed between 2023 Open Beta and 2024–2025 Relaunch.
 const TEXTURE_ALIASES: &[&[&str]] = &[
-    &["basecolor", "albedo", "diffuse", "color", "basemap", "maintex", "diffusemap", "basecolormap", "basetexture"],
+    &[
+        "basecolor",
+        "albedo",
+        "diffuse",
+        "color",
+        "basemap",
+        "maintex",
+        "diffusemap",
+        "basecolormap",
+        "basetexture",
+        "portrait",
+        "icon",
+        "image",
+        "characterportrait",
+    ],
     &["normal", "normalmap", "bump", "bumpmap", "nrm", "normaltexture"],
     &["orm", "mrao", "arm", "roughness", "metallic", "packed", "materialmask", "ormtexture", "roughnessmetallic"],
     &["emissive", "emissivemap", "glow", "emission", "emissivetexture"],
