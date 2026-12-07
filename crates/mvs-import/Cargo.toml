@@ -21,6 +21,7 @@ mvs-pak.workspace = true
 mvs-iostore.workspace = true
 mvs-uasset.workspace = true
 mvs-store.workspace = true
+mvs-release.workspace = true
 # the roster's keys (mvs-protocol roster)
 mvs-protocol.workspace = true
 # the shadermap kind's hashed names (hash.rs: hashed_name, city_hash64); the draw contexts and DrawRefs (draw.rs)

@@ -123,7 +123,7 @@ fn run_import_inner(mut args: Vec<String>, out_path: Option<&Path>) -> Result<St
     install_relaunch_character(&relaunch_dir, &store_dir, &char_filter, key_override.as_deref(), &donor_char, out_path)
 }
 
-fn detect_store_dir() -> Option<PathBuf> {
+pub(super) fn detect_store_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()

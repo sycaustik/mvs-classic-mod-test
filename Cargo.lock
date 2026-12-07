@@ -970,6 +970,7 @@ dependencies = [
  "mvs-math",
  "mvs-pak",
  "mvs-protocol",
+ "mvs-release",
  "mvs-store",
  "mvs-uasset",
  "rayon",
