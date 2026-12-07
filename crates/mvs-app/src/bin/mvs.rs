@@ -731,6 +731,15 @@ fn log_panics(data: &std::path::Path) {
     }));
 }
 
+fn log_error(data: &std::path::Path, e: &dyn std::fmt::Display) {
+    let at = mvs_app::import::serve::iso_utc(std::time::SystemTime::now());
+    let line = format!("{} at {at}\nfatal error: {e}\n\n", mvs_version::version_line());
+    let _ = std::fs::create_dir_all(data);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data.join("crash.log")) {
+        let _ = std::io::Write::write_all(&mut f, line.as_bytes());
+    }
+}
+
 fn run(a: Args) -> mvs_app::Result<()> {
     log_panics(&a.shell.data);
     // a player's run: online for the app's life on the release's online.json (below), the data folder's game for
@@ -1047,10 +1056,12 @@ fn main() -> ExitCode {
     }
     mvs_audio::out::wasapi::set_muted(a.muted);
     mvs_app::platform::set_background(a.background);
+    let data_dir = a.shell.data.clone();
     match run(a) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("mvs: {e}");
+            log_error(&data_dir, &e);
             ExitCode::FAILURE
         }
     }
