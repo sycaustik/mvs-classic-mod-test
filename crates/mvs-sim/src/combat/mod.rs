@@ -76,6 +76,23 @@ pub fn register(r: &mut Registry) -> Result<(), RegistryError> {
     perks::register(r)?;
     // SpawnedPlatformParent_C
     crate::world::spawned_platform::register(r)?;
+    // Generic projectiles for opt-in custom/backported characters (<store>/chars/).
+    for class in [
+        crate::actors::ProjectileClass::CustomProjectileA,
+        crate::actors::ProjectileClass::CustomProjectileB,
+        crate::actors::ProjectileClass::CustomProjectileC,
+    ] {
+        r.actors.enter(
+            class.name(),
+            crate::registry::ActorEntry {
+                foreign_owner: true,
+                ..crate::registry::ActorEntry::new(
+                    crate::actors::ActorClass::Projectile(class),
+                    crate::registry::ActorHooks::Projectile(crate::registry::entries::ProjectileHooks::default()),
+                )
+            },
+        )?;
+    }
     Ok(())
 }
 
