@@ -530,6 +530,41 @@ fn state_label(o: &mut Overlay<'_>, st: &mut ShapesState, w: &World, f: FighterI
     if invuln {
         v += " · invulnerable";
     }
+    let inp = &fm.controls.inp;
+    let mut in_parts: Vec<&str> = Vec::new();
+    let dir_s = match (inp.x > 0.3, inp.x < -0.3, inp.y > 0.3, inp.y < -0.3) {
+        (true, false, true, false) => "UR",
+        (false, true, true, false) => "UL",
+        (true, false, false, true) => "DR",
+        (false, true, false, true) => "DL",
+        (true, false, _, _) => "R",
+        (false, true, _, _) => "L",
+        (_, _, true, false) => "U",
+        (_, _, false, true) => "D",
+        _ => "N",
+    };
+    in_parts.push(dir_s);
+    if inp.attack {
+        in_parts.push("Atk");
+    }
+    if inp.special {
+        in_parts.push("Spc");
+    }
+    if inp.jump || inp.jump_local {
+        in_parts.push("Jmp");
+    }
+    if inp.dodge || inp.neutral_evade {
+        in_parts.push("Ddg");
+    }
+    if inp.taunt.is_some() || inp.taunt_held {
+        in_parts.push("Tnt");
+    }
+    let clip_name = w.names.str(fm.anim.anim);
+    let in_line = if clip_name.is_empty() {
+        format!("in: {}", in_parts.join("+"))
+    } else {
+        format!("in: {} · {clip_name}", in_parts.join("+"))
+    };
     let lines = [
         format!(
             "P{} {}{} · {} dmg",
@@ -543,6 +578,7 @@ fn state_label(o: &mut Overlay<'_>, st: &mut ShapesState, w: &World, f: FighterI
             None => w.names.str(fm.anim.loco_anim).to_owned(),
         },
         v,
+        in_line,
     ];
     let x = at.x;
     let y = f64::from(fi::actor_y(w, f)) + f64::from(fi::capsule_half(w, f)) + (at.y - f64::from(fi::mesh_wy(w, f)));
