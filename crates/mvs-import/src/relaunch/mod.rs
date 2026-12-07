@@ -7,6 +7,7 @@
 //! - [`reparent_material`]: UE5 `UeMaterialInstance` re-parented onto an Open Beta donor `MVMT` material with live
 //!   preshader re-evaluation.
 
+pub mod bake_boxes;
 pub mod encode_anim;
 pub mod encode_mesh;
 pub mod encode_skeleton;
@@ -15,6 +16,7 @@ pub mod import_char;
 pub mod inspect;
 pub mod install_char;
 pub mod reparent_material;
+pub mod ue5_combat;
 
 pub use encode_anim::encode_ue_anim_sequence;
 pub use encode_mesh::encode_ue_skeletal_mesh;

@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::{IndexMap, IndexSet};
-use mvs_data::fighter::{Component, LookMeshes, Notify, Section, Segment, SkinLook, SkinLookAudio, Slot, SubMesh};
+use mvs_data::fighter::{
+    ActorDef, Component, LookMeshes, Notify, NotifyTick, Section, Segment, SkinLook, SkinLookAudio, Slot, SubMesh,
+};
 use mvs_data::value::{Props as DataProps, Value as DataValue};
-use mvs_data::{CharData, CustomCharMeta};
+use mvs_data::{CharData, CustomCharMeta, F32s};
 use mvs_iostore::assets::anim::read_anim_sequence;
 use mvs_iostore::assets::material::read_material_instance;
 use mvs_iostore::assets::mesh::{MeshReadOptions, read_skeletal_mesh};
@@ -35,11 +37,18 @@ use crate::jsonbin::json_bin;
 use crate::kinds::fighter::draws::SkinMesh;
 use crate::kinds::object::OBJECT_KIND_VERSION;
 use crate::kinds::text::{GAME_CULTURE, TEXT_KIND_VERSION};
+use crate::relaunch::bake_boxes::{
+    BakeShapeDef, bake_relaunch_boxes, build_default_shapes, most_weighted_bone, weapon_bone_local_offsets,
+};
 use crate::relaunch::encode_anim::encode_ue_anim_sequence;
 use crate::relaunch::encode_mesh::encode_ue_skeletal_mesh;
 use crate::relaunch::encode_skeleton::encode_ue_skeleton;
 use crate::relaunch::encode_texture::encode_ue_texture;
 use crate::relaunch::reparent_material::{TextureInfo, reparent_ue_material};
+use crate::relaunch::ue5_combat::{
+    DecodedCombatNotifies, Ue5Collider, build_default_hitframe_notify, build_hitframe_notify, build_move_notify,
+    build_spawner_notify, decode_montage_combat_notifies, extract_colliders_from_value,
+};
 use crate::run::run_id;
 use crate::run::store_lock::StoreLock;
 
@@ -186,6 +195,7 @@ struct ConvertedAnimMeta {
     object_path: String,
     asset_name: String,
     length: f64,
+    skeleton: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -195,7 +205,23 @@ struct DecodedMontage {
     rate_scale: f64,
     segments: Vec<Segment>,
     sections: Vec<Section>,
-    hitbox_windows: Vec<(f64, f64)>,
+    combat: DecodedCombatNotifies,
+}
+
+#[derive(Default)]
+struct PatchSummary {
+    move_bindings: Vec<String>,
+    guitar_bone: Option<String>,
+    idle_guitar_pos: [f64; 3],
+    idle_guitar_scale: f64,
+    guitar_clips: Vec<String>,
+    bat_mesh: Option<String>,
+    wings_mesh: Option<String>,
+    bat_anims: Vec<String>,
+    stake_mesh: Option<String>,
+    amp_mesh: Option<String>,
+    baked_shapes: usize,
+    baked_anims: usize,
 }
 
 /// Converts a Relaunch character matching `char_filter` from `relaunch_dir` and installs it into `<store_dir>/chars/`.
@@ -254,16 +280,19 @@ pub fn install_relaunch_character(
     let _ = writeln!(log, "matched packages: {}", matched.len());
     write_checkpoint(out_path, &log, &format!("converting {} packages...", matched.len()));
 
+    type RawMontageEntry = (String, IndexMap<String, UeValue>, IndexMap<String, (String, IndexMap<String, UeValue>)>);
+
     let mut textures: IndexMap<String, Vec<u8>> = IndexMap::new();
     let mut texture_infos: IndexMap<String, TextureInfo> = IndexMap::new();
     let mut skeletons: IndexMap<String, Vec<u8>> = IndexMap::new();
+    let mut skeleton_meta: IndexMap<String, UeReferenceSkeleton> = IndexMap::new();
     let mut primary_skeleton: Option<UeReferenceSkeleton> = None;
     let mut meshes: IndexMap<String, Vec<u8>> = IndexMap::new();
     let mut mesh_meta: IndexMap<String, UeSkeletalMesh> = IndexMap::new();
     let mut animations: IndexMap<String, Vec<u8>> = IndexMap::new();
     let mut anim_metas: Vec<ConvertedAnimMeta> = Vec::new();
-    let mut decoded_montages: Vec<DecodedMontage> = Vec::new();
-    let mut fad_probes: Vec<String> = Vec::new();
+    let mut raw_montages: Vec<RawMontageEntry> = Vec::new();
+    let mut external_collider_sets: IndexMap<String, Vec<Ue5Collider>> = IndexMap::new();
     let mut raw_materials: Vec<UeMaterialInstance> = Vec::new();
     let mut char_meta: Option<DecodedCharMeta> = None;
     let mut skins: Vec<DecodedSkinMeta> = Vec::new();
@@ -307,8 +336,9 @@ pub fn install_relaunch_character(
                         match catch_res(|| encode_ue_skeleton(&obj_path, &sk)) {
                             Ok(bytes) => {
                                 if primary_skeleton.as_ref().is_none_or(|p| sk.bones.len() > p.bones.len()) {
-                                    primary_skeleton = Some(sk);
+                                    primary_skeleton = Some(sk.clone());
                                 }
+                                skeleton_meta.insert(obj_path.clone(), sk);
                                 skeletons.insert(obj_path, bytes);
                             }
                             Err(e) => warnings.push(format!("{path}: Skeleton encode: {e}")),
@@ -347,6 +377,7 @@ pub fn install_relaunch_character(
                                     object_path: anim.path.clone(),
                                     asset_name,
                                     length: anim.sequence_length.max(0.1),
+                                    skeleton: anim.skeleton.clone(),
                                 });
                                 animations.insert(anim.path, mva3);
                             }
@@ -355,120 +386,57 @@ pub fn install_relaunch_character(
                         Err(e) => warnings.push(format!("{path}: AnimSequence: {e}")),
                     }
                 }
-                "AnimMontage" => {
-                    if let Ok(obj) = catch_res(|| read_export_object(&raw, exp.index, &cx)) {
+                "PfgColliderSet" | "MvsColliderSet" => {
+                    if let Ok((ip, _)) = catch_res(|| read_export_object_partial(&raw, exp.index, &cx)) {
                         let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
-                        let name = asset_short(&obj_path);
-                        let low = name.to_ascii_lowercase();
-                        if low == "c031_attack_combo1_montage"
-                            || low == "c031_attack_air_forwardv2_montage1"
-                            || low == "c031_attack_special_forward_montage"
-                        {
-                            if let Some(notifies) = obj.props.get("Notifies").and_then(UeValue::as_array) {
-                                let sample: Vec<String> = notifies
-                                    .iter()
-                                    .filter_map(UeValue::as_struct)
-                                    .filter(|n| {
-                                        let cls = n
-                                            .get("NotifyStateClass")
-                                            .or_else(|| n.get("Notify"))
-                                            .and_then(UeValue::as_object_path)
-                                            .unwrap_or_default();
-                                        let cl = cls.to_ascii_lowercase();
-                                        cl.contains("hitbox") || cl.contains("spawn") || cl.contains("movecommand")
-                                    })
-                                    .take(4)
-                                    .map(|n| {
-                                        let ks: Vec<String> = n
-                                            .iter()
-                                            .filter(|(k, _)| {
-                                                matches!(
-                                                    k.as_str(),
-                                                    "TriggerTimeOffset"
-                                                        | "SegmentBeginTime"
-                                                        | "LinkValue"
-                                                        | "Time"
-                                                        | "Duration"
-                                                        | "NotifyName"
-                                                        | "NotifyStateClass"
-                                                        | "Notify"
-                                                )
-                                            })
-                                            .map(|(k, v)| format!("{k}={v:?}"))
-                                            .collect();
-                                        format!("{{{}}}", ks.join(", "))
-                                    })
-                                    .collect();
-                                fad_probes.push(format!(
-                                    "MTG {name} Notifies({}): {}",
-                                    notifies.len(),
-                                    sample.join(" | ")
-                                ));
-                            }
-                            for e in hdr.resolved_exports(mount.global_script.as_ref()) {
-                                if e.is_top_level {
-                                    continue;
-                                }
-                                let cls = e.class_path.rsplit(['.', ':']).next().unwrap_or(&e.class_path);
-                                if matches!(cls, "MvsHitboxSetAnimNotifyState" | "MvsSpawnNotifyState")
-                                    && let Ok((ip, _)) = catch_res(|| read_export_object_partial(&raw, e.index, &cx))
-                                {
-                                    let dump = format!("{ip:?}");
-                                    let trunc: String = dump.chars().take(600).collect();
-                                    fad_probes.push(format!("MTG {name}::{cls}: {trunc}"));
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(m) = parse_ue_montage(&obj_path, &obj.props) {
-                            decoded_montages.push(m);
+                        let mut list = Vec::new();
+                        extract_colliders_from_value(&UeValue::Struct(ip), &IndexMap::new(), &mut list);
+                        if !list.is_empty() {
+                            external_collider_sets.insert(obj_path.to_ascii_lowercase(), list.clone());
+                            external_collider_sets.insert(asset_short(&obj_path).to_ascii_lowercase(), list);
                         }
                     }
                 }
-                "PfgFixedAnimDataAsset" => {
-                    let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
-                    let name = asset_short(&obj_path);
-                    let low_name = name.to_ascii_lowercase();
-                    let interesting = low_name.contains("combo1")
-                        || low_name.contains("attack_up")
-                        || low_name.contains("air_forward")
-                        || low_name.contains("special_down")
-                        || low_name.contains("special_forward_montage")
-                        || low_name.contains("special_up");
-                    if fad_probes.len() < 8 && (interesting || fad_probes.len() < 2) {
-                        let inner_classes: Vec<String> = hdr
-                            .resolved_exports(mount.global_script.as_ref())
-                            .into_iter()
-                            .filter(|e| !e.is_top_level)
-                            .map(|e| {
-                                let cls = e.class_path.rsplit(['.', ':']).next().unwrap_or(&e.class_path);
-                                let low_cls = cls.to_ascii_lowercase();
-                                if (low_cls.contains("hit")
-                                    || low_cls.contains("spawn")
-                                    || low_cls.contains("move")
-                                    || low_cls.contains("branch"))
-                                    && let Ok((ip, _)) = catch_res(|| read_export_object_partial(&raw, e.index, &cx))
-                                {
-                                    let ks: Vec<&str> = ip.keys().map(String::as_str).take(8).collect();
-                                    return format!("{cls}{ks:?}");
-                                }
-                                cls.to_owned()
-                            })
-                            .collect();
-                        match catch_res(|| read_export_object_partial(&raw, exp.index, &cx)) {
-                            Ok((props, _)) => {
-                                let n_count =
-                                    props.get("NotifyData").and_then(UeValue::as_array).map_or(0, |a| a.len());
-                                fad_probes.push(format!(
-                                    "{name}: NotifyData={n_count}, inner({}): {}",
-                                    inner_classes.len(),
-                                    inner_classes.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
-                                ));
+                "AnimMontage" => {
+                    if let Ok(obj) = catch_res(|| read_export_object(&raw, exp.index, &cx)) {
+                        let obj_path = hdr.export_object_path(exp.index, mount.global_script.as_ref());
+                        let mut inner_by_path: IndexMap<String, (String, IndexMap<String, UeValue>)> = IndexMap::new();
+                        for e in hdr.resolved_exports(mount.global_script.as_ref()) {
+                            if e.is_top_level {
+                                continue;
                             }
-                            Err(e) => {
-                                fad_probes.push(format!("{name}: ERR {e}"));
+                            let cls = e.class_path.rsplit(['.', ':']).next().unwrap_or(&e.class_path);
+                            let cl = cls.to_ascii_lowercase();
+                            let want = cl.contains("hitbox")
+                                || cl.contains("movecommand")
+                                || cl.contains("chargeattack")
+                                || cl.contains("spawnnotify")
+                                || cl.contains("actionbranch")
+                                || cl.contains("collider");
+                            if !want {
+                                continue;
+                            }
+                            if let Ok((ip, _)) = catch_res(|| read_export_object_partial(&raw, e.index, &cx)) {
+                                let ep = hdr.export_object_path(e.index, mount.global_script.as_ref());
+                                let ep_low = ep.to_ascii_lowercase();
+                                let tail = ep_low.rsplit([':', '.', '/']).next().unwrap_or(&ep_low).to_owned();
+                                if cl.contains("collider") {
+                                    let mut list = Vec::new();
+                                    extract_colliders_from_value(
+                                        &UeValue::Struct(ip.clone()),
+                                        &IndexMap::new(),
+                                        &mut list,
+                                    );
+                                    if !list.is_empty() {
+                                        external_collider_sets.insert(ep_low.clone(), list.clone());
+                                        external_collider_sets.insert(tail.clone(), list);
+                                    }
+                                }
+                                inner_by_path.insert(ep_low, (cls.to_owned(), ip.clone()));
+                                inner_by_path.entry(tail).or_insert((cls.to_owned(), ip));
                             }
                         }
+                        raw_montages.push((obj_path, obj.props, inner_by_path));
                     }
                 }
                 "MaterialInstanceConstant" => match catch_res(|| read_material_instance(&raw, exp.index, &cx)) {
@@ -490,6 +458,12 @@ pub fn install_relaunch_character(
             }
         }
     }
+
+    // Parse all AnimMontages after all PfgColliderSet exports have been gathered.
+    let decoded_montages: Vec<DecodedMontage> = raw_montages
+        .iter()
+        .filter_map(|(obj_path, props, inner)| parse_ue_montage(obj_path, props, inner, &external_collider_sets))
+        .collect();
 
     // Re-parent materials: material pack entries are keyed by bare object path (no `?ctx=`), while
     // fighter/ui entries reference them as DrawRefs (`<path>?ctx=skin` / `<path>?ctx=slate`).
@@ -545,14 +519,13 @@ pub fn install_relaunch_character(
     let _ = writeln!(log, "  materials (MVMT):  {}", materials.len());
     let _ = writeln!(log, "  skins decoded:     {}", skins.len());
 
-    // Pick Marceline's primary body mesh (prefer "body" submesh over 3-vert Core mesh so she's visible immediately!).
+    // Pick the primary body mesh (prefer "body" submesh over 3-vert Core mesh so she's visible immediately!).
     let primary_body_mesh_for = |skin: &DecodedSkinMeta| -> Option<String> {
         skin.sub_meshes
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("body"))
             .map(|(_, (m, _))| m.clone())
             .or_else(|| {
-                // Otherwise pick the largest skeletal mesh in this skin's submeshes or MeshOverride.
                 skin.sub_meshes
                     .values()
                     .map(|(m, _)| m)
@@ -575,6 +548,7 @@ pub fn install_relaunch_character(
     let _ = writeln!(log, "  primary body mesh: {default_body_mesh}");
 
     // 1. Build additive gamedata (/GameData/Index.Index + /GameData/Char/<key>.<key>).
+    write_checkpoint(out_path, &log, "baking hitboxes & combat data...");
     let base_gd = open_base_pack(store_dir, &base_manifest, mvs_data::KIND)?;
     let mut gd_index: mvs_data::Index =
         mvs_data::decode(&base_gd.bytes(mvs_data::path::INDEX).map_err(|e| e.to_string())?)
@@ -588,18 +562,20 @@ pub fn install_relaunch_character(
         .map_err(|e| format!("read donor gamedata Char/{donor_char}: {e}"))?;
     let mut char_data: CharData =
         mvs_data::decode(&donor_bytes).map_err(|e| format!("decode donor CharData {donor_char}: {e}"))?;
-    let move_bindings = patch_char_data(
+    let summary = patch_char_data(
         &mut char_data,
         &char_key,
         &default_body_mesh,
         &skins,
         primary_skeleton.as_ref(),
+        &skeleton_meta,
         &mesh_meta,
+        &animations,
         &anim_metas,
         &decoded_montages,
     );
 
-    // 2. Build /Fighter/<key>.<key> draws JSON.
+    // 2. Build /Fighter/<key>.<key> draws JSON (including actor entries for Bat, Wings, Stake, Amp/Note).
     let fighter_json = build_fighter_entry(&char_key, &skins, &primary_body_mesh_for, &mesh_meta, &skin_mat_paths)?;
 
     // 3. Build additive menuscene entries (Podium + Preview/<key>/Default + per-skin Previews).
@@ -710,7 +686,32 @@ pub fn install_relaunch_character(
     }
     let _ = writeln!(
         log,
-        "\n--- LOCO & NAV STATE ---\n  anim: idle={:?} run={:?} run_stop={:?} jump1={:?} fall={:?}\n  nav:  dash={:?} dash_turn={:?} qdt={:?}\n  subs: {:?}",
+        "\n--- SUBMESHES, WEAPONS, FORMS & BOXES ---\n  registered subs: {:?}\n  hidden at idle:  {:?}\n  guitar bone:     {:?} (idle_pos={:.1?}, idle_scale={:.3}, active_clips={})\n  guitar clips:    {:?}\n  demon/bat form:  bat={:?} wings={:?} bat_anims({}): {:?}\n  projectiles:     stake={:?} amp={:?}\n  baked BoxIndex:  shapes={} anims={} collider_sets={}",
+        char_data.fighter.skin.sub_meshes.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
+        char_data.def.sub_hidden,
+        summary.guitar_bone,
+        summary.idle_guitar_pos,
+        summary.idle_guitar_scale,
+        summary.guitar_clips.len(),
+        summary.guitar_clips.iter().take(12).collect::<Vec<_>>(),
+        summary.bat_mesh,
+        summary.wings_mesh,
+        summary.bat_anims.len(),
+        summary.bat_anims.iter().take(10).collect::<Vec<_>>(),
+        summary.stake_mesh,
+        summary.amp_mesh,
+        summary.baked_shapes,
+        summary.baked_anims,
+        external_collider_sets.len(),
+    );
+    let _ = writeln!(log, "\n--- CONVERTED MESHES ({}) ---", mesh_meta.len());
+    for (p, m) in &mesh_meta {
+        let verts = m.lods.first().map_or(0, |l| l.position.vertices);
+        let _ = writeln!(log, "  {} (bones={}, verts={verts})", asset_short(p), m.ref_skeleton.bones.len());
+    }
+    let _ = writeln!(
+        log,
+        "\n--- LOCO & NAV STATE ---\n  anim: idle={:?} run={:?} run_stop={:?} jump1={:?} fall={:?}\n  nav:  dash={:?} dash_turn={:?} qdt={:?}",
         char_data.def.anim.idle,
         char_data.def.anim.run,
         char_data.def.anim.run_stop,
@@ -719,66 +720,15 @@ pub fn install_relaunch_character(
         char_data.def.nav.dash,
         char_data.def.nav.dash_turn,
         char_data.fighter.pawn.get("QuickDashTurnAnim").and_then(|v| v.as_str()),
-        char_data.fighter.skin.sub_meshes.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
     );
-    if let Some(body_m) = mesh_meta.get(&default_body_mesh) {
-        let _ = writeln!(log, "\n--- BODY MESH MATERIALS ({}) ---", body_m.materials.len());
-        let body_ov = default_skin
-            .sub_meshes
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("body"))
-            .map(|(_, (_, mats))| mats.as_slice())
-            .filter(|m| !m.is_empty())
-            .unwrap_or(&default_skin.materials);
-        for (si, slot) in body_m.materials.iter().enumerate() {
-            let mat_path = body_ov.get(si).cloned().or_else(|| slot.material.clone()).unwrap_or_default();
-            let mi_info = raw_materials.iter().find(|m| m.path == mat_path).map(|mi| {
-                format!(
-                    "parent={:?} blend={:?} tex={:?} scalars={:?}",
-                    mi.parent.as_deref().map(asset_short),
-                    mi.overrides.blend_mode,
-                    mi.textures.iter().map(|(k, v)| format!("{k}={}", asset_short(v))).collect::<Vec<_>>(),
-                    mi.scalars.iter().take(6).collect::<Vec<_>>(),
-                )
-            });
-            let _ = writeln!(
-                log,
-                "  slot[{si}] name={:?} mat={} {}",
-                slot.slot_name,
-                asset_short(&mat_path),
-                mi_info.as_deref().unwrap_or("(no MI)")
-            );
-        }
-    }
-    let sub_keys: Vec<String> = default_skin
-        .sub_meshes
-        .iter()
-        .map(|(k, (p, _))| {
-            let bones = mesh_meta
-                .get(p)
-                .map(|m| m.ref_skeleton.bones.iter().take(8).cloned().collect::<Vec<_>>())
-                .unwrap_or_default();
-            format!(
-                "{k}={} bones({}):{bones:?}",
-                asset_short(p),
-                mesh_meta.get(p).map_or(0, |m| m.ref_skeleton.bones.len())
-            )
-        })
-        .collect();
-    let _ = writeln!(log, "\n--- SKIN SUBMESHES ({}) ---\n  {}", sub_keys.len(), sub_keys.join("\n  "));
-
     let _ = writeln!(
         log,
         "\n--- MOVE & NAV BINDINGS ({} bound, montages={}) ---",
-        move_bindings.len(),
+        summary.move_bindings.len(),
         decoded_montages.len(),
     );
-    for b in &move_bindings {
+    for b in &summary.move_bindings {
         let _ = writeln!(log, "  {b}");
-    }
-    let _ = writeln!(log, "\n--- UE5 COMBAT NOTIFY PROBES ({}) ---", fad_probes.len());
-    for f in &fad_probes {
-        let _ = writeln!(log, "  {f}");
     }
     let _ = writeln!(log, "\nLaunch MVS Classic and pick {:?} in Lab or Local Play!", cmeta.display_name);
     Ok(log)
@@ -1038,24 +988,204 @@ fn parse_skin_meta(object_path: &str, props: &IndexMap<String, UeValue>) -> Deco
     }
 }
 
-fn is_visible_submesh(key: &str, mesh_path: &str, mesh_meta: &IndexMap<String, UeSkeletalMesh>) -> bool {
+/// Returns `true` iff a skin submesh belongs on the character's primary body skeleton (same bone count as the body
+/// mesh, non-empty LODs, and not an alternate transformation form like the 440-bone Bat/Demon body or wings).
+fn is_body_compatible_submesh(
+    key: &str,
+    mesh_path: &str,
+    body_bones: usize,
+    mesh_meta: &IndexMap<String, UeSkeletalMesh>,
+) -> bool {
     let kl = key.to_ascii_lowercase();
     let pl = mesh_path.to_ascii_lowercase();
     if kl == "body"
         || kl.contains("bat")
         || kl.contains("demon")
+        || kl.contains("wings")
         || kl.contains("core")
         || kl.contains("transform")
-        || kl.contains("guitar")
-        || kl.contains("bass")
-        || kl.contains("axe")
-        || kl.contains("weapon")
         || pl.contains("_b_skelmesh")
-        || pl.contains("bass")
+        || pl.contains("_wings_")
     {
         return false;
     }
-    mesh_meta.get(mesh_path).is_some_and(|m| m.ref_skeleton.bones.len() > 100 && !m.lods.is_empty())
+    mesh_meta
+        .get(mesh_path)
+        .is_some_and(|m| !m.lods.is_empty() && body_bones > 0 && m.ref_skeleton.bones.len() == body_bones)
+}
+
+/// Returns `true` iff a body-compatible submesh should start HIDDEN at idle (no `PrimaryMesh` tag, inserted into
+/// `cd.def.sub_hidden`): weapons (Axe Bass, shown only on active attack frames) and alternate facial expression layers
+/// (eyesSlits, eyesLarge, browsMed, browsLarge, browLine*, teeth*, fangs — driven dynamically by animation curves so
+/// only default `eyes` and `browsSmall` show at rest).
+fn starts_hidden_submesh(key: &str, mesh_path: &str) -> bool {
+    let kl = key.to_ascii_lowercase();
+    let pl = mesh_path.to_ascii_lowercase();
+    let tokens = [
+        "guitar", "bass", "axe", "weapon", "slit", "large", "med", "browline", "teeth", "fang", "mouth", "tongue",
+        "eyelid", "blink", "angry", "sad", "happy",
+    ];
+    tokens.iter().any(|t| kl.contains(t) || pl.contains(t))
+}
+
+/// Maps per-clip `(t0, t1)` intervals into montage timeline `(start, dur)` intervals through the montage's `segments`.
+fn map_clip_spans_to_montage(
+    segments: &[Segment],
+    clip_windows: &IndexMap<String, Vec<(f64, f64)>>,
+    mtg_len: f64,
+) -> Vec<(f64, f64)> {
+    let mut raw: Vec<(f64, f64)> = Vec::new();
+    for seg in segments {
+        let Some(spans) = clip_windows.get(&seg.anim) else { continue };
+        let rate = seg.rate.max(0.05);
+        for &(c0, c1) in spans {
+            let ov0 = c0.max(seg.a0);
+            let ov1 = c1.min(seg.a1);
+            if ov1 - ov0 < 0.025 {
+                continue;
+            }
+            let m0 = (seg.start + (ov0 - seg.a0) / rate).clamp(0.0, mtg_len);
+            let m1 = (seg.start + (ov1 - seg.a0) / rate).clamp(m0, mtg_len);
+            if m1 - m0 >= 0.025 {
+                raw.push((m0, m1));
+            }
+        }
+    }
+    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (s, e) in raw {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1 + 0.06
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged.into_iter().map(|(s, e)| (s, (e - s).max(0.04))).collect()
+}
+
+/// Picks the best-matching separate-skeleton (e.g. 440-bone Bat/Demon) animation clip for a Demon special montage.
+fn pick_bat_anim<'a>(bat_anims: &'a [String], montage_name: &str) -> Option<&'a str> {
+    if bat_anims.is_empty() {
+        return None;
+    }
+    let q = montage_name.to_ascii_lowercase();
+    let want_up = q.contains("_up");
+    let want_down = q.contains("_down");
+    let want_fwd = q.contains("forward") || q.contains("side");
+    let want_air = q.contains("air");
+
+    bat_anims
+        .iter()
+        .max_by_key(|a| {
+            let l = a.to_ascii_lowercase();
+            let mut s = 0i32;
+            if want_up && l.contains("up") {
+                s += 30;
+            }
+            if want_down && l.contains("down") {
+                s += 30;
+            }
+            if want_fwd && (l.contains("forward") || l.contains("dash") || l.contains("charge") || l.contains("fly")) {
+                s += 25;
+            }
+            if want_air && (l.contains("air") || l.contains("fly")) {
+                s += 15;
+            }
+            if l.contains("attack") || l.contains("special") {
+                s += 10;
+            }
+            if l.contains("idle") || l.contains("fly") {
+                s += 5;
+            }
+            s
+        })
+        .map(String::as_str)
+}
+
+/// Builds a native MVS Classic projectile `ActorDef` (used for `CustomProjectileA_C` Stake and `CustomProjectileB_C`
+/// Amp/Note) that moves, hits, knocks back, and renders its real converted UE5 3D `SkeletalMesh`.
+#[allow(clippy::too_many_arguments)]
+fn build_custom_projectile_def(
+    mesh_short: &str,
+    damage: f64,
+    base_kb: f64,
+    kb_scaling: f64,
+    kb_dir: (f64, f64),
+    sphere_radius: f64,
+    gravity_scale: f64,
+    max_lifetime: f64,
+    destroy_on_env: bool,
+    scale: f64,
+) -> ActorDef {
+    let mut kb_vec = DataProps::new();
+    kb_vec.insert("X".into(), DataValue::Num(kb_dir.0));
+    kb_vec.insert("Y".into(), DataValue::Num(kb_dir.1));
+
+    let mut hit_dmg = DataProps::new();
+    hit_dmg.insert("Damage".into(), DataValue::Num(damage));
+    hit_dmg.insert("BaseKnockBack".into(), DataValue::Num(base_kb));
+    hit_dmg.insert("KnockBackScaling".into(), DataValue::Num(kb_scaling));
+    hit_dmg.insert("KnockBackDirection".into(), DataValue::Obj(kb_vec.clone()));
+    hit_dmg.insert("KnockBackDirectionVector".into(), DataValue::Obj(kb_vec));
+    hit_dmg.insert("HitReaction".into(), DataValue::Num(2.0));
+    hit_dmg.insert("HitPauseTime".into(), DataValue::Num(0.1));
+    hit_dmg.insert("HitStunMult".into(), DataValue::Num(1.0));
+    hit_dmg.insert("KBI_Multiplier".into(), DataValue::Num(1.0));
+    hit_dmg.insert("HitEachActorOnlyOnce".into(), DataValue::Bool(true));
+    hit_dmg.insert("PlayOnHitEffects".into(), DataValue::Bool(true));
+
+    let mut p = DataProps::new();
+    p.insert("EnableProjectileMovement".into(), DataValue::Bool(true));
+    p.insert("HitBoxOn?".into(), DataValue::Bool(true));
+    p.insert("Supports2DHitboxes".into(), DataValue::Bool(false));
+    p.insert("DestroyOnHitFighter".into(), DataValue::Bool(true));
+    p.insert("DestroyOnCollideWithEnvironment".into(), DataValue::Bool(destroy_on_env));
+    p.insert("DestroyOnHitHeavyProjectile".into(), DataValue::Bool(true));
+    p.insert("MaxLifetime".into(), DataValue::Num(max_lifetime));
+    p.insert("ProjectileAttackType".into(), DataValue::Num(0.0));
+    p.insert("HitBoxDamage".into(), DataValue::Obj(hit_dmg));
+
+    let mut plat_resp = DataProps::new();
+    plat_resp.insert("Channel".into(), DataValue::Str("Platform".into()));
+    plat_resp.insert("Response".into(), DataValue::Str("ECR_Ignore".into()));
+    let mut coll_resps = DataProps::new();
+    coll_resps.insert("ResponseArray".into(), DataValue::Arr(vec![DataValue::Obj(plat_resp)]));
+    let mut body_inst = DataProps::new();
+    body_inst.insert("CollisionProfileName".into(), DataValue::Str("ProjectileNavNoPlatform".into()));
+    body_inst.insert("CollisionEnabled".into(), DataValue::Str("ECollisionEnabled::QueryOnly".into()));
+    body_inst.insert("CollisionResponses".into(), DataValue::Obj(coll_resps));
+
+    let mut capsule = DataProps::new();
+    capsule.insert("CapsuleRadius".into(), DataValue::Num(24.0));
+    capsule.insert("CapsuleHalfHeight".into(), DataValue::Num(24.0));
+    capsule.insert("BodyInstance".into(), DataValue::Obj(body_inst));
+
+    let mut pmv = DataProps::new();
+    pmv.insert("bRotationFollowsVelocity".into(), DataValue::Bool(true));
+    pmv.insert("ProjectileGravityScale".into(), DataValue::Num(gravity_scale));
+    pmv.insert("bShouldBounce".into(), DataValue::Bool(false));
+
+    let mut hitbox = DataProps::new();
+    hitbox.insert("ComponentTags".into(), DataValue::Arr(vec![DataValue::Str("HitBox".into())]));
+    hitbox.insert("SphereRadius".into(), DataValue::Num(sphere_radius));
+
+    let mut rel_scale = DataProps::new();
+    rel_scale.insert("X".into(), DataValue::Num(scale));
+    rel_scale.insert("Y".into(), DataValue::Num(scale));
+    rel_scale.insert("Z".into(), DataValue::Num(scale));
+    let mut skel_comp = DataProps::new();
+    skel_comp.insert("SkeletalMesh".into(), DataValue::Str(mesh_short.to_owned()));
+    skel_comp.insert("RelativeScale3D".into(), DataValue::Obj(rel_scale));
+
+    let mut components = DataProps::new();
+    components.insert("Capsule".into(), DataValue::Obj(capsule));
+    components.insert("ProjectileMovement".into(), DataValue::Obj(pmv));
+    components.insert("HitBox".into(), DataValue::Obj(hitbox));
+    components.insert("SkeletalMesh".into(), DataValue::Obj(skel_comp));
+
+    ActorDef { p, components, supers: Some("SpawnedActorParent_C".into()), ifaces: Some("BPI_Projectiles_C".into()) }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1286,12 +1416,15 @@ fn patch_char_data(
     default_body_mesh: &str,
     skins: &[DecodedSkinMeta],
     primary_skeleton: Option<&UeReferenceSkeleton>,
+    skeleton_meta: &IndexMap<String, UeReferenceSkeleton>,
     mesh_meta: &IndexMap<String, UeSkeletalMesh>,
+    animations: &IndexMap<String, Vec<u8>>,
     anim_metas: &[ConvertedAnimMeta],
     decoded_montages: &[DecodedMontage],
-) -> Vec<String> {
+) -> PatchSummary {
+    let mut summary = PatchSummary::default();
     cd.key = char_key.to_owned();
-    // Use generic NO_HOOKS instead of Shaggy's custom hooks (no Shaggy rage/sandwich/kick overrides).
+    // Use generic NO_HOOKS + CUSTOM_GENERIC curve-driven face hook instead of Shaggy's hooks.
     cd.custom = Some(CustomCharMeta { base_hooks: None, base_render: None, source: Some("relaunch".into()) });
 
     // Rebuild skeleton metadata from the Relaunch character's own skeleton so donor virtual_bones,
@@ -1326,6 +1459,8 @@ fn patch_char_data(
 
     let def_skin = &skins[0];
     let body_name = asset_short(default_body_mesh).to_owned();
+    let body_mesh = mesh_meta.get(default_body_mesh);
+    let body_bones = body_mesh.map_or(0, |m| m.ref_skeleton.bones.len());
     cd.fighter.skin.name = def_skin.asset_name.clone();
     cd.fighter.skin.mesh = body_name.clone();
     cd.fighter.skin.sub_meshes.clear();
@@ -1336,31 +1471,135 @@ fn patch_char_data(
     // Remove donor's SkeletalMeshComponents that belonged to donor submeshes so they don't collide.
     cd.fighter.components.pawn.retain(|_, c| c.ty != "SkeletalMeshComponent");
 
-    // Register only truly body-compatible visible submeshes (skip Guitar/Bass whose unmapped weapon root
-    // lies on the floor, and skip DemonForm/Bat whose 440-bone skeleton differs from the 543-bone body).
+    // Register ONLY bone-count-compatible submeshes on the primary body skeleton (excludes 440-bone Bat/Wings).
+    // Keep default `eyes` + `browsSmall` visible (`PrimaryMesh`), while starting alt face layers (`eyesSlits`,
+    // `eyesLarge`, `browsMed`, `browsLarge`, `browLine*`, `teeth*`, `fangs`) and `Guitar` HIDDEN in `sub_hidden`
+    // so she never stacks 11 face layers or drags the Axe Bass on the floor at idle!
+    let mut guitar_sub_key: Option<String> = None;
+    let mut guitar_mesh_path: Option<String> = None;
     for (sub_key, (sub_path, _)) in &def_skin.sub_meshes {
-        if is_visible_submesh(sub_key, sub_path, mesh_meta) {
-            let short = asset_short(sub_path).to_owned();
-            let tag_lc = sub_key.to_ascii_lowercase();
-            cd.fighter.skin.sub_meshes.push(SubMesh {
-                key: sub_key.to_owned(),
-                mesh: short.clone(),
-                path: Some(sub_path.to_owned()),
-                tags: Vec::new(),
-            });
-            if !cd.def.sub_meshes.contains(&tag_lc) {
-                cd.def.sub_meshes.push(tag_lc);
-            }
-            let tags = vec![DataValue::Str(sub_key.to_owned()), DataValue::Str("PrimaryMesh".into())];
-            let mut p = DataProps::new();
-            p.insert("SkeletalMesh".into(), DataValue::Str(short));
-            p.insert("ComponentTags".into(), DataValue::Arr(tags));
-            cd.fighter.components.pawn.insert(
-                format!("SubMesh_{sub_key}"),
-                Component { ty: "SkeletalMeshComponent".into(), p: DataValue::Obj(p), socket: None },
-            );
+        if !is_body_compatible_submesh(sub_key, sub_path, body_bones, mesh_meta) {
+            continue;
         }
+        let short = asset_short(sub_path).to_owned();
+        let tag_lc = sub_key.to_ascii_lowercase();
+        let hidden = starts_hidden_submesh(sub_key, sub_path);
+        if guitar_sub_key.is_none() && (tag_lc.contains("guitar") || tag_lc.contains("bass") || tag_lc.contains("axe"))
+        {
+            guitar_sub_key = Some(tag_lc.clone());
+            guitar_mesh_path = Some(sub_path.clone());
+        }
+        cd.fighter.skin.sub_meshes.push(SubMesh {
+            key: sub_key.to_owned(),
+            mesh: short.clone(),
+            path: Some(sub_path.to_owned()),
+            tags: Vec::new(),
+        });
+        if !cd.def.sub_meshes.contains(&tag_lc) {
+            cd.def.sub_meshes.push(tag_lc.clone());
+        }
+        if hidden && !cd.def.sub_hidden.contains(&tag_lc) {
+            cd.def.sub_hidden.push(tag_lc);
+        }
+        let mut tags = vec![DataValue::Str(sub_key.to_owned())];
+        if !hidden {
+            tags.push(DataValue::Str("PrimaryMesh".into()));
+        }
+        let mut p = DataProps::new();
+        p.insert("SkeletalMesh".into(), DataValue::Str(short));
+        p.insert("ComponentTags".into(), DataValue::Arr(tags));
+        cd.fighter.components.pawn.insert(
+            format!("SubMesh_{sub_key}"),
+            Component { ty: "SkeletalMeshComponent".into(), p: DataValue::Obj(p), socket: None },
+        );
     }
+
+    // Locate separate-skeleton Bat/Demon form meshes (440-bone), Bat animations, and Stake/Amp projectile meshes.
+    let bat_mesh_path = def_skin
+        .sub_meshes
+        .iter()
+        .find(|(k, (p, _))| {
+            let kl = k.to_ascii_lowercase();
+            let pl = p.to_ascii_lowercase();
+            kl.contains("bat") || pl.contains("_b_skelmesh")
+        })
+        .map(|(_, (p, _))| p.clone())
+        .or_else(|| mesh_meta.keys().find(|p| p.to_ascii_lowercase().contains("_b_skelmesh")).cloned());
+    let wings_mesh_path = def_skin
+        .sub_meshes
+        .iter()
+        .find(|(k, (p, _))| k.to_ascii_lowercase().contains("wings") || p.to_ascii_lowercase().contains("_wings_"))
+        .map(|(_, (p, _))| p.clone())
+        .or_else(|| mesh_meta.keys().find(|p| p.to_ascii_lowercase().contains("_wings_")).cloned());
+    let bat_bones = bat_mesh_path.as_deref().and_then(|p| mesh_meta.get(p)).map_or(0, |m| m.ref_skeleton.bones.len());
+    let bat_skel_paths: IndexSet<String> = skeleton_meta
+        .iter()
+        .filter(|(_, sk)| bat_bones > 0 && sk.bones.len() != body_bones && sk.bones.len().abs_diff(bat_bones) <= 32)
+        .map(|(p, _)| p.to_ascii_lowercase())
+        .collect();
+    let bat_anims: Vec<String> = anim_metas
+        .iter()
+        .filter(|a| {
+            a.skeleton.as_deref().is_some_and(|s| bat_skel_paths.contains(&s.to_ascii_lowercase()))
+                || a.asset_name.to_ascii_lowercase().contains("_b_")
+        })
+        .map(|a| a.asset_name.clone())
+        .collect();
+    let bat_mesh_short = bat_mesh_path.as_deref().map(|p| asset_short(p).to_owned());
+    let wings_mesh_short = wings_mesh_path.as_deref().map(|p| asset_short(p).to_owned());
+
+    let prop_meshes: Vec<&String> = mesh_meta
+        .keys()
+        .filter(|p| {
+            let l = p.to_ascii_lowercase();
+            *p != default_body_mesh
+                && !l.contains("_b_skelmesh")
+                && !l.contains("_wings_")
+                && !l.contains("core")
+                && !l.contains("eyes")
+                && !l.contains("brow")
+                && !l.contains("teeth")
+                && !l.contains("fang")
+                && !l.contains("_skelmesh.")
+                && mesh_meta.get(*p).is_some_and(|m| !m.lods.is_empty())
+        })
+        .collect();
+    let pick_prop = |tokens: &[&str]| -> Option<String> {
+        for tok in tokens {
+            if let Some(p) = prop_meshes.iter().find(|p| p.to_ascii_lowercase().contains(tok)) {
+                return Some(asset_short(p).to_owned());
+            }
+        }
+        None
+    };
+    let fallback_prop = prop_meshes
+        .iter()
+        .find(|p| !p.to_ascii_lowercase().contains("bass") && !p.to_ascii_lowercase().contains("guitar"))
+        .or_else(|| prop_meshes.first())
+        .map(|p| asset_short(p).to_owned())
+        .or_else(|| guitar_mesh_path.as_deref().map(|p| asset_short(p).to_owned()))
+        .unwrap_or_else(|| body_name.clone());
+    let stake_mesh_short =
+        pick_prop(&["stake", "wood", "spear", "dagger", "spike", "proj"]).unwrap_or_else(|| fallback_prop.clone());
+    let amp_mesh_short = pick_prop(&["amp", "speaker", "note", "music", "mic", "bass", "guitar"])
+        .unwrap_or_else(|| stake_mesh_short.clone());
+
+    summary.bat_mesh.clone_from(&bat_mesh_short);
+    summary.wings_mesh.clone_from(&wings_mesh_short);
+    summary.bat_anims.clone_from(&bat_anims);
+    summary.stake_mesh = Some(stake_mesh_short.clone());
+    summary.amp_mesh = Some(amp_mesh_short.clone());
+
+    // Register CustomProjectileA_C (Stake) & CustomProjectileB_C (Amp/Note) in cd.fighter.actors!
+    let actor_defs = cd.fighter.actors.get_or_insert_with(IndexMap::new);
+    actor_defs.insert(
+        "CustomProjectileA_C".into(),
+        build_custom_projectile_def(&stake_mesh_short, 8.0, 1450.0, 15.0, (1.0, 0.45), 48.0, 0.10, 2.2, true, 1.0),
+    );
+    actor_defs.insert(
+        "CustomProjectileB_C".into(),
+        build_custom_projectile_def(&amp_mesh_short, 6.5, 1250.0, 13.0, (0.9, 0.55), 56.0, 0.0, 2.8, false, 1.0),
+    );
 
     // Register all converted meshes in paths.meshes so mvs-view resolves them cleanly.
     cd.fighter.paths.meshes.clear();
@@ -1371,16 +1610,31 @@ fn patch_char_data(
 
     let anim_len_by_name: IndexMap<&str, f64> = anim_metas.iter().map(|a| (a.asset_name.as_str(), a.length)).collect();
 
+    // Filter locomotion candidates to body-skeleton clips so 440-bone Bat animations never get bound to human idle/run!
+    let body_anim_metas: Vec<&ConvertedAnimMeta> = anim_metas
+        .iter()
+        .filter(|a| !a.skeleton.as_deref().is_some_and(|s| bat_skel_paths.contains(&s.to_ascii_lowercase())))
+        .collect();
+    let body_anims_owned: Vec<ConvertedAnimMeta> = body_anim_metas
+        .iter()
+        .map(|a| ConvertedAnimMeta {
+            object_path: a.object_path.clone(),
+            asset_name: a.asset_name.clone(),
+            length: a.length,
+            skeleton: a.skeleton.clone(),
+        })
+        .collect();
+    let loco_pool = if body_anims_owned.is_empty() { anim_metas } else { &body_anims_owned };
+
     // Remap every animation clip in paths.clips to the Relaunch character's best-matching converted MVA3 sequence
     // so her skeleton never samples the donor's animations.
-    if !anim_metas.is_empty() {
-        let fallback_idle = pick_best_anim(anim_metas, "standing_idle");
+    let mut donor_clip_to_new: IndexMap<String, String> = IndexMap::new();
+    if !loco_pool.is_empty() {
+        let fallback_idle = pick_best_anim(loco_pool, "standing_idle");
         for (clip_name, clip_path) in cd.fighter.paths.clips.iter_mut() {
-            let best = pick_best_anim(anim_metas, clip_name);
-            *clip_path = best.map_or_else(
-                || fallback_idle.map_or_else(|| anim_metas[0].object_path.clone(), |a| a.object_path.clone()),
-                |a| a.object_path.clone(),
-            );
+            let best = pick_best_anim(loco_pool, clip_name).or(fallback_idle).unwrap_or(&loco_pool[0]);
+            *clip_path = best.object_path.clone();
+            donor_clip_to_new.insert(clip_name.clone(), best.asset_name.clone());
         }
         for a in anim_metas {
             cd.fighter.paths.clips.insert(a.asset_name.clone(), a.object_path.clone());
@@ -1396,7 +1650,7 @@ fn patch_char_data(
         // Explicitly bind `cd.def.anim` locomotion clips to exact Relaunch `Nav_*` and `HR_*` sequences!
         let find_anim = |needles: &[&str]| -> Option<String> {
             for needle in needles {
-                if let Some(a) = anim_metas.iter().find(|a| {
+                if let Some(a) = loco_pool.iter().find(|a| {
                     let l = a.asset_name.to_ascii_lowercase();
                     !is_banned_dash_attack(&l) && l.ends_with(needle)
                 }) {
@@ -1404,7 +1658,7 @@ fn patch_char_data(
                 }
             }
             for needle in needles {
-                if let Some(a) = anim_metas.iter().find(|a| {
+                if let Some(a) = loco_pool.iter().find(|a| {
                     let l = a.asset_name.to_ascii_lowercase();
                     !is_banned_dash_attack(&l) && !l.contains("attack") && !l.contains("special") && l.contains(needle)
                 }) {
@@ -1451,23 +1705,12 @@ fn patch_char_data(
         cd.def.anim.looping.clear();
     }
 
-    // Grab a clean donor `AnimNotify_Hitframe_C` template so attacks/specials always have valid hitboxes.
-    let hitframe_template: Option<Notify> = cd
-        .fighter
-        .montages
-        .values()
-        .flat_map(|m| m.notifies.iter())
-        .find(|n| n.cls == "AnimNotify_Hitframe_C")
-        .cloned();
-
-    // Bind `cd.def.nav` navigation montages (`dash`, `dash_turn`, `QuickDashTurnAnim`, `fwd_evade`, `spot_dodge`,
-    // `wall_jump`, `evades`) directly to Marceline's exact `C031_Nav_*` / `C031_Evade_*` clips so walking/dashing
-    // NEVER plays an attack montage!
+    // Bind `cd.def.nav` navigation montages directly to Marceline's exact `C031_Nav_*` / `C031_Evade_*` clips.
     cd.def.nav_sets.clear();
     let mut nav_montage_clips: IndexMap<String, String> = IndexMap::new();
     let pick_nav_clip = |needles: &[&str]| -> Option<String> {
         for needle in needles {
-            if let Some(a) = anim_metas.iter().find(|a| a.asset_name.to_ascii_lowercase().ends_with(needle)) {
+            if let Some(a) = loco_pool.iter().find(|a| a.asset_name.to_ascii_lowercase().ends_with(needle)) {
                 return Some(a.asset_name.clone());
             }
         }
@@ -1531,22 +1774,19 @@ fn patch_char_data(
         }
     }
 
-    // Discover exact (Ground/Air, Button, Direction, ComboStep) for every donor montage from branch_groups,
-    // re-bind to Marceline's real UE5 AnimMontage, strip Shaggy-specific notifies, and alias cd.boxes.anims
-    // so mvs-sim's hitbox & hurtbox lookups succeed on every frame!
+    // ---- PHASE 1: Bind Nav montages & match every combat donor montage to a DecodedMontage, collecting all extra
+    //      UE5 ColliderSet hitbox shapes & vacuum sockets so Phase 2 can bake Marceline's real 543-bone BoxIndex!
     let move_slots = collect_branch_move_slots(cd);
-    let mut binding_log = Vec::new();
-    let fallback_box_anim = cd.boxes.anims.values().next().cloned();
-    let mut new_box_anims: Vec<(String, mvs_data::boxes::BoxAnim)> = Vec::new();
+    let valid_clips: IndexSet<&str> = anim_metas.iter().map(|a| a.asset_name.as_str()).collect();
+    let mut combat_bindings: Vec<(String, usize)> = Vec::new();
+    let mut extra_hit_shapes: Vec<BakeShapeDef> = Vec::new();
+    let mut extra_sockets: Vec<String> = Vec::new();
 
     if !decoded_montages.is_empty() {
-        let valid_clips: IndexSet<&str> = anim_metas.iter().map(|a| a.asset_name.as_str()).collect();
         for (mname, mtg) in cd.fighter.montages.iter_mut() {
             let slot_info = move_slots.get(mname);
             let ml = mname.to_ascii_lowercase();
 
-            // 1. Handle navigation/locomotion montages (`dash`, `dash_turn`, `QuickDashTurn`, `evades`, `wall_jump`,
-            //    `run`, `land`, `ledge`, `pickup`, `throw`, `recover`, etc.) directly with exact Nav/Evade clips!
             let inferred_nav = nav_montage_clips.get(mname).cloned().or_else(|| {
                 if slot_info.is_some() {
                     return None;
@@ -1607,118 +1847,376 @@ fn patch_char_data(
                 }
                 mtg.notifies
                     .retain(|n| is_generic_combat_notify(&n.cls) && !n.cls.to_ascii_lowercase().contains("hitframe"));
-                binding_log.push(format!("[NAV] {mname} -> {nav_clip} (len={clip_len:.2}s)"));
+                summary.move_bindings.push(format!("[NAV] {mname} -> {nav_clip} (len={clip_len:.2}s)"));
                 continue;
             }
 
             let Some(src) = pick_montage_for_slot(decoded_montages, mname, slot_info) else { continue };
-            let usable_segs: Vec<Segment> =
-                src.segments.iter().filter(|s| valid_clips.contains(s.anim.as_str())).cloned().collect();
-            if usable_segs.is_empty() {
+            let Some(src_idx) = decoded_montages.iter().position(|d| std::ptr::eq(d, src)) else { continue };
+            if !src.segments.iter().any(|s| valid_clips.contains(s.anim.as_str())) {
                 continue;
             }
-            let old_clip = mtg.slots.first().and_then(|s| s.segments.first()).map(|s| s.anim.clone());
-            let old_box =
-                old_clip.as_deref().and_then(|c| cd.boxes.anims.get(c)).or(fallback_box_anim.as_ref()).cloned();
-
-            let old_len = mtg.length.max(0.05);
-            let new_len = src.length.max(0.1);
-            let scale = new_len / old_len;
-            mtg.length = new_len;
-            mtg.rate_scale = src.rate_scale;
-
-            for seg in &usable_segs {
-                if let Some(mut ba) = old_box.clone() {
-                    ba.length = anim_len_by_name.get(seg.anim.as_str()).copied().unwrap_or(new_len).max(0.1);
-                    new_box_anims.push((seg.anim.clone(), ba));
-                }
-            }
-
-            if let Some(slot) = mtg.slots.first_mut() {
-                slot.segments = usable_segs;
-            } else {
-                mtg.slots.push(Slot {
-                    slot: "DefaultSlot".into(),
-                    segments: usable_segs,
-                    empty_segments: None,
-                    additive: None,
-                });
-            }
-            if mtg.sections.is_empty() && !src.sections.is_empty() {
-                mtg.sections.clone_from(&src.sections);
-            } else {
-                for sec in &mut mtg.sections {
-                    sec.t = (sec.t * scale).min((new_len - 0.01).max(0.0));
-                }
-            }
-
-            // Strip donor-specific notifies (Shaggy sandwich/rage/VFX/audio) while keeping generic combat notifies.
-            mtg.notifies.retain(|n| is_generic_combat_notify(&n.cls));
-            for n in &mut mtg.notifies {
-                n.t = (n.t * scale).min((new_len - 0.01).max(0.0));
-                if n.dur > 0.0 {
-                    n.dur = (n.dur * scale).min((new_len - n.t).max(0.01));
-                }
-            }
-
-            let is_special_slot = slot_info.is_some_and(|sl| sl.button.to_ascii_lowercase().contains("special"));
-            let is_attack_slot =
-                slot_info.is_some_and(|sl| sl.button.to_ascii_lowercase().contains("attack") || is_special_slot);
-
-            // Apply Marceline's REAL UE5 MvsHitboxSetAnimNotifyState active windows when decoded!
-            if is_attack_slot {
-                let template = mtg
-                    .notifies
-                    .iter()
-                    .find(|n| n.cls.to_ascii_lowercase().contains("hitframe"))
-                    .cloned()
-                    .or_else(|| hitframe_template.clone());
-                if !src.hitbox_windows.is_empty()
-                    && let Some(tpl) = template
+            for (hi, hb) in src.combat.hitboxes.iter().enumerate() {
+                if let Some(ref v) = hb.vacuum
+                    && !v.socket.is_empty()
+                    && v.socket != "None"
                 {
-                    mtg.notifies.retain(|n| !n.cls.to_ascii_lowercase().contains("hitframe"));
-                    for &(t0, dur) in &src.hitbox_windows {
-                        let mut hf = tpl.clone();
-                        hf.t = t0.clamp(0.0, (new_len - 0.04).max(0.0));
-                        hf.dur = dur.clamp(0.04, (new_len - hf.t).max(0.04));
-                        mtg.notifies.push(hf);
-                    }
-                } else if !mtg.notifies.iter().any(|n| n.cls.to_ascii_lowercase().contains("hitframe"))
-                    && let Some(mut hf) = template
-                {
-                    hf.t = (new_len * 0.22).min((new_len - 0.05).max(0.0));
-                    hf.dur = (new_len * 0.35).clamp(0.08, (new_len - hf.t).max(0.05));
-                    mtg.notifies.push(hf);
+                    extra_sockets.push(v.socket.clone());
                 }
+                // Pre-register any concrete UE5 ColliderSet shapes under the exact same tag names Phase 3 emits.
+                let _ = build_hitframe_notify(&src.asset_name, hi, hb, false, &mut extra_hit_shapes);
             }
-
-            if let Some(sl) = slot_info {
-                let hits = mtg.notifies.iter().filter(|n| n.cls.to_ascii_lowercase().contains("hitframe")).count();
-                binding_log.push(format!(
-                    "[{}/{}/{}/#{}] {} -> {} (len={:.2}s, hitframes={hits}, ue5_hits={})",
-                    if sl.is_air { "Air" } else { "Gnd" },
-                    sl.button,
-                    sl.direction,
-                    sl.combo_step,
-                    mname,
-                    src.asset_name,
-                    new_len,
-                    src.hitbox_windows.len(),
-                ));
-            }
+            combat_bindings.push((mname.clone(), src_idx));
         }
     }
 
-    for (clip, ba) in new_box_anims {
-        cd.boxes.anims.entry(clip).or_insert(ba);
+    // ---- PHASE 2: Bake Marceline's real 543-bone FK BoxIndex + F32s + exact held-guitar windows!
+    let guitar_mesh = guitar_mesh_path.as_deref().and_then(|p| mesh_meta.get(p));
+    let detected_guitar_bone = guitar_mesh.and_then(most_weighted_bone);
+    let guitar_offsets = match (guitar_mesh, detected_guitar_bone.as_deref()) {
+        (Some(gm), Some(gb)) => weapon_bone_local_offsets(gm, gb),
+        _ => ([0.0, 0.0, 0.0], [0.0, 0.0, 50.0]),
+    };
+
+    let mut guitar_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
+    if let Some(bm) = body_mesh {
+        let m_scale =
+            if cd.boxes.mesh_scale.is_finite() && cd.boxes.mesh_scale > 0.1 { cd.boxes.mesh_scale } else { 1.0 };
+        let m_z = if cd.boxes.mesh_z.is_finite() { cd.boxes.mesh_z } else { -cd.def.cap_half };
+        let shapes = build_default_shapes(
+            &bm.ref_skeleton,
+            detected_guitar_bone.as_deref(),
+            guitar_offsets,
+            extra_hit_shapes,
+            &extra_sockets,
+        );
+        let clip_pairs: Vec<(String, String)> =
+            anim_metas.iter().map(|a| (a.asset_name.clone(), a.object_path.clone())).collect();
+        let mut baked = bake_relaunch_boxes(
+            bm,
+            skeleton_meta,
+            animations,
+            &clip_pairs,
+            &shapes,
+            m_scale,
+            m_z,
+            detected_guitar_bone.as_deref(),
+        );
+        // Alias donor clip names in paths.clips to their remapped Marceline BoxAnim so BoxSampler always hits.
+        let fallback_ba = baked.index.anims.values().next().cloned();
+        for (donor_name, new_name) in &donor_clip_to_new {
+            if let Some(ba) = baked.index.anims.get(new_name).cloned().or_else(|| fallback_ba.clone()) {
+                baked.index.anims.entry(donor_name.clone()).or_insert(ba);
+            }
+        }
+        summary.guitar_bone.clone_from(&baked.guitar_bone);
+        summary.idle_guitar_pos = baked.idle_guitar_pos;
+        summary.idle_guitar_scale = baked.idle_guitar_scale;
+        summary.guitar_clips = baked.guitar_windows.keys().cloned().collect();
+        summary.baked_shapes = baked.index.shapes.len();
+        summary.baked_anims = baked.index.anims.len();
+        guitar_windows = baked.guitar_windows;
+        cd.boxes = baked.index;
+        cd.box_data = F32s(baked.data);
     }
-    if let Some(fb) = fallback_box_anim {
-        for a in anim_metas {
-            cd.boxes.anims.entry(a.asset_name.clone()).or_insert_with(|| {
-                let mut ba = fb.clone();
-                ba.length = a.length.max(0.1);
-                ba
+
+    // ---- PHASE 3: Apply real UE5 hitboxes, movement commands, crisp cancel windows, held-only Axe Bass,
+    //      440-bone Bat/Demon transform, and Stake/Amp projectiles to every bound combat montage!
+    let default_branch_group = cd.fighter.branch_groups.keys().next().cloned();
+    for (mname, src_idx) in combat_bindings {
+        let Some(mtg) = cd.fighter.montages.get_mut(&mname) else { continue };
+        let src = &decoded_montages[src_idx];
+        let slot_info = move_slots.get(&mname);
+        let usable_segs: Vec<Segment> =
+            src.segments.iter().filter(|s| valid_clips.contains(s.anim.as_str())).cloned().collect();
+        if usable_segs.is_empty() {
+            continue;
+        }
+
+        let old_len = mtg.length.max(0.05);
+        let raw_len = src.length.max(0.1);
+        let is_special_slot = slot_info.is_some_and(|sl| sl.button.to_ascii_lowercase().contains("special"));
+        let is_attack_slot =
+            slot_info.is_some_and(|sl| sl.button.to_ascii_lowercase().contains("attack") || is_special_slot);
+
+        // Detect exact Axe Bass held windows for this montage from Phase 2's FK bone analysis!
+        let mut g_spans = map_clip_spans_to_montage(&usable_segs, &guitar_windows, raw_len);
+        let src_low = src.asset_name.to_ascii_lowercase();
+        if g_spans.is_empty() && (src_low.contains("guitar") || src_low.contains("bass")) {
+            g_spans.push((0.02, (raw_len - 0.04).max(0.1)));
+        }
+        let uses_guitar = !g_spans.is_empty();
+
+        // Compute the true active combat end time so multi-second UE5 recovery tails don't trap the fighter!
+        let first_hit_t = src.combat.hitboxes.iter().map(|h| h.t).fold(f64::INFINITY, f64::min);
+        let mut last_active_end = src.combat.hitboxes.iter().map(|h| h.t + h.dur).fold(0.0_f64, f64::max);
+        for mv in &src.combat.moves {
+            last_active_end = last_active_end.max(mv.t + mv.dur);
+        }
+        for sp in &src.combat.spawns {
+            last_active_end = last_active_end.max(sp.t + sp.dur);
+        }
+        let new_len = if is_attack_slot && last_active_end > 0.05 && raw_len > last_active_end + 0.55 {
+            (last_active_end + 0.38).clamp(0.42, raw_len)
+        } else if is_attack_slot && last_active_end <= 0.05 && raw_len > 1.25 {
+            1.05
+        } else {
+            raw_len
+        };
+        let scale = new_len / old_len;
+        mtg.length = new_len;
+        mtg.rate_scale = src.rate_scale;
+
+        if let Some(slot) = mtg.slots.first_mut() {
+            slot.segments = usable_segs;
+        } else {
+            mtg.slots.push(Slot {
+                slot: "DefaultSlot".into(),
+                segments: usable_segs,
+                empty_segments: None,
+                additive: None,
             });
+        }
+        if mtg.sections.is_empty() && !src.sections.is_empty() {
+            mtg.sections.clone_from(&src.sections);
+        } else {
+            for sec in &mut mtg.sections {
+                sec.t = (sec.t * scale).min((new_len - 0.01).max(0.0));
+            }
+        }
+
+        // Strip donor-specific notifies, old hitframes, and old submesh/spawner notifies.
+        mtg.notifies.retain(|n| {
+            let nl = n.cls.to_ascii_lowercase();
+            is_generic_combat_notify(&n.cls)
+                && !nl.contains("hitframe")
+                && !nl.contains("submesh")
+                && !nl.contains("spawner")
+        });
+        // If UE5 provided real movement commands, replace donor Shaggy movement/gravity notifies cleanly.
+        if !src.combat.moves.is_empty() {
+            mtg.notifies.retain(|n| {
+                let nl = n.cls.to_ascii_lowercase();
+                !nl.contains("movecommand") && !nl.contains("launchself") && !nl.contains("setgravity")
+            });
+        }
+        for n in &mut mtg.notifies {
+            n.t = (n.t * scale).min((new_len - 0.01).max(0.0));
+            if n.dur > 0.0 {
+                n.dur = (n.dur * scale).min((new_len - n.t).max(0.01));
+            }
+        }
+
+        // 1. Emit real UE5 Hitframes (real Damage, BaseKB, KBScaling, KBAngle, Hitpause, Hitstun, Vacuum, Marceline tags).
+        let mut unused_shapes = Vec::new();
+        let mut hit_count = 0usize;
+        if is_attack_slot {
+            if !src.combat.hitboxes.is_empty() {
+                for (hi, hb) in src.combat.hitboxes.iter().enumerate() {
+                    let mut n = build_hitframe_notify(&src.asset_name, hi, hb, uses_guitar, &mut unused_shapes);
+                    n.t = n.t.clamp(0.0, (new_len - 0.04).max(0.0));
+                    n.dur = n.dur.clamp(0.04, (new_len - n.t).max(0.04));
+                    mtg.notifies.push(n);
+                    hit_count += 1;
+                }
+            } else {
+                let t0 = (new_len * 0.20).min((new_len - 0.06).max(0.0));
+                let dur = (new_len * 0.28).clamp(0.08, (new_len - t0).max(0.06));
+                mtg.notifies.push(build_default_hitframe_notify(&src.asset_name, t0, dur, uses_guitar));
+                hit_count += 1;
+            }
+        }
+
+        // 2. Emit real UE5 MoveCommands / Launch / Gravity notifies.
+        let mut move_count = 0usize;
+        for mv in &src.combat.moves {
+            let mut n = build_move_notify(mv);
+            n.t = n.t.clamp(0.0, (new_len - 0.03).max(0.0));
+            n.dur = n.dur.clamp(0.03, (new_len - n.t).max(0.03));
+            mtg.notifies.push(n);
+            move_count += 1;
+        }
+
+        // 3. Re-align AnimNotify_BranchWindow_C to crisp 2023 Open Beta combo & dodge/jump cancel windows!
+        if is_attack_slot {
+            let f_hit = if first_hit_t.is_finite() { first_hit_t } else { (new_len * 0.20).min(0.25) };
+            let l_hit = if last_active_end > 0.05 { last_active_end } else { (new_len * 0.45).min(0.65) };
+            let ue5_cancel = src
+                .combat
+                .branches
+                .iter()
+                .filter(|b| b.t >= f_hit + 0.02 && b.t < new_len - 0.04)
+                .map(|b| b.t)
+                .fold(f64::INFINITY, f64::min);
+            let ue5_cancel = ue5_cancel.is_finite().then_some(ue5_cancel);
+
+            let mut has_recovery_cancel = false;
+            for n in &mut mtg.notifies {
+                if n.cls != "AnimNotify_BranchWindow_C" {
+                    continue;
+                }
+                let is_combo = n.p.get("Branches").and_then(DataValue::as_arr).is_some_and(|a| !a.is_empty());
+                let has_groups = n.p.get("BranchGroups").and_then(DataValue::as_arr).is_some_and(|a| !a.is_empty());
+                if is_combo {
+                    let t0 =
+                        ue5_cancel.unwrap_or((l_hit - 0.03).max(f_hit + 0.04)).clamp(0.06, (new_len - 0.06).max(0.06));
+                    n.t = t0;
+                    n.dur = (new_len - t0).max(0.05);
+                } else if has_groups {
+                    has_recovery_cancel = true;
+                    let t0 = ue5_cancel.unwrap_or(l_hit + 0.08).clamp(0.10, (new_len - 0.06).max(0.10));
+                    n.t = t0;
+                    n.dur = (new_len - t0).max(0.05);
+                }
+            }
+            if !has_recovery_cancel && let Some(ref bg) = default_branch_group {
+                let t0 = ue5_cancel.unwrap_or(l_hit + 0.12).clamp(0.14, (new_len - 0.06).max(0.14));
+                let mut bp = DataProps::new();
+                bp.insert("BranchGroups".into(), DataValue::Arr(vec![DataValue::Str(bg.clone())]));
+                mtg.notifies.push(Notify {
+                    cls: "AnimNotify_BranchWindow_C".into(),
+                    inst: None,
+                    t: t0,
+                    dur: (new_len - t0).max(0.05),
+                    state: true,
+                    tick: NotifyTick::Queued,
+                    track: 4,
+                    p: bp,
+                    seq: None,
+                    slot: None,
+                });
+            }
+        }
+
+        // 4. Emit held-only Axe Bass visibility windows (NEVER ReverseWhenAnimBlendsOut = true!).
+        if let Some(ref gtag) = guitar_sub_key {
+            for &(gs, gdur) in &g_spans {
+                let t0 = gs.clamp(0.0, (new_len - 0.03).max(0.0));
+                let dur = gdur.clamp(0.03, (new_len - t0).max(0.03));
+                let mut vp = DataProps::new();
+                vp.insert("SubmeshTag".into(), DataValue::Str(gtag.clone()));
+                vp.insert("Visible".into(), DataValue::Bool(true));
+                vp.insert("ReverseAtNotifyEnd".into(), DataValue::Bool(true));
+                vp.insert("ReverseWhenAnimBlendsOut".into(), DataValue::Bool(false));
+                mtg.notifies.push(Notify {
+                    cls: "AnimNotify_SetSubmeshVisibility_C".into(),
+                    inst: None,
+                    t: t0,
+                    dur,
+                    state: true,
+                    tick: NotifyTick::Queued,
+                    track: 6,
+                    p: vp,
+                    seq: None,
+                    slot: None,
+                });
+            }
+        }
+
+        // 5. Wire real 440-bone Bat/Demon transformation (with HideOwnerBody: true) on Demon Specials!
+        let is_demon_special = is_special_slot
+            && (src_low.contains("special_down")
+                || src_low.contains("special_up")
+                || src_low.contains("air_special_forward")
+                || src_low.contains("air_neutral_special")
+                || src_low.contains("bat")
+                || src_low.contains("demon"));
+        let mut demon_spawned = false;
+        if is_demon_special && let Some(ref bmesh) = bat_mesh_short {
+            let banim = pick_bat_anim(&bat_anims, &src.asset_name);
+            let t0 = 0.04_f64.min((new_len - 0.08).max(0.0));
+            let active_end =
+                if last_active_end > 0.1 { (last_active_end + 0.14).min(new_len - 0.04) } else { new_len - 0.06 };
+            let dur = (active_end - t0).clamp(0.20, (new_len - t0).max(0.05));
+            let mut bp = DataProps::new();
+            bp.insert("Mesh".into(), DataValue::Str(bmesh.clone()));
+            if let Some(a) = banim {
+                bp.insert("Animation".into(), DataValue::Str(a.to_owned()));
+            }
+            bp.insert("LoopAnimation".into(), DataValue::Bool(true));
+            bp.insert("Socket".into(), DataValue::Str("None".into()));
+            bp.insert("HideOwnerBody".into(), DataValue::Bool(true));
+            mtg.notifies.push(Notify {
+                cls: "AnimNotify_SubMeshSpawn_C".into(),
+                inst: None,
+                t: t0,
+                dur,
+                state: true,
+                tick: NotifyTick::Queued,
+                track: 7,
+                p: bp,
+                seq: None,
+                slot: None,
+            });
+            if let Some(ref wmesh) = wings_mesh_short {
+                let mut wp = DataProps::new();
+                wp.insert("Mesh".into(), DataValue::Str(wmesh.clone()));
+                if let Some(a) = banim {
+                    wp.insert("Animation".into(), DataValue::Str(a.to_owned()));
+                }
+                wp.insert("LoopAnimation".into(), DataValue::Bool(true));
+                wp.insert("Socket".into(), DataValue::Str("None".into()));
+                wp.insert("HideOwnerBody".into(), DataValue::Bool(false));
+                mtg.notifies.push(Notify {
+                    cls: "AnimNotify_SubMeshSpawn_C".into(),
+                    inst: None,
+                    t: t0,
+                    dur,
+                    state: true,
+                    tick: NotifyTick::Queued,
+                    track: 7,
+                    p: wp,
+                    seq: None,
+                    slot: None,
+                });
+            }
+            demon_spawned = true;
+        }
+
+        // 6. Wire real Stake (CustomProjectileA_C) & Amp/Note (CustomProjectileB_C) projectile spawns!
+        let mut spawn_count = 0usize;
+        if !src.combat.spawns.is_empty() {
+            for sp in &src.combat.spawns {
+                let hl = sp.hint.to_ascii_lowercase();
+                let is_amp =
+                    hl.contains("amp") || hl.contains("speaker") || hl.contains("note") || hl.contains("music");
+                let cls = if is_amp { "CustomProjectileB_C" } else { "CustomProjectileA_C" };
+                let (init_spd, max_spd) = if is_amp { (1000.0, 1200.0) } else { (1750.0, 1950.0) };
+                let t0 = sp.t.clamp(0.05, (new_len - 0.06).max(0.05));
+                mtg.notifies.push(build_spawner_notify(cls, t0, sp.offset_xy, (1.0, 0.0), init_spd, max_spd));
+                spawn_count += 1;
+            }
+        } else if is_special_slot
+            && let Some(sl) = slot_info
+            && (sl.direction.to_ascii_lowercase().contains("neutral")
+                || (!sl.is_air && sl.direction.to_ascii_lowercase().contains("forward")))
+        {
+            let t0 = (if first_hit_t.is_finite() { first_hit_t } else { 0.22 }).clamp(0.08, (new_len - 0.08).max(0.08));
+            mtg.notifies.push(build_spawner_notify(
+                "CustomProjectileA_C",
+                t0,
+                (75.0, 105.0),
+                (1.0, 0.0),
+                1750.0,
+                1950.0,
+            ));
+            spawn_count += 1;
+        }
+
+        if let Some(sl) = slot_info {
+            summary.move_bindings.push(format!(
+                "[{}/{}/{}/#{}] {} -> {} (len={:.2}s, hits={hit_count}/ue5={}, moves={move_count}, spawns={spawn_count}{}{})",
+                if sl.is_air { "Air" } else { "Gnd" },
+                sl.button,
+                sl.direction,
+                sl.combo_step,
+                mname,
+                src.asset_name,
+                new_len,
+                src.combat.hitboxes.len(),
+                if uses_guitar { ", GUITAR" } else { "" },
+                if demon_spawned { ", DEMON" } else { "" },
+            ));
         }
     }
 
@@ -1748,7 +2246,7 @@ fn patch_char_data(
         );
     }
     cd.fighter.skins = Some(skin_looks);
-    binding_log
+    summary
 }
 
 fn build_fighter_entry(
@@ -1769,23 +2267,32 @@ fn build_fighter_entry(
         .or_else(|| skin_mat_paths.first())
         .map(|p| format!("{p}?ctx=skin"));
 
-    let make_skin_mesh = |mesh_path: &str, overrides: &[String]| -> SkinMesh {
+    let make_slot_mats = |mesh_path: &str, overrides: &[String]| -> Vec<Option<String>> {
         let slot_count = mesh_meta.get(mesh_path).map_or(1, |m| m.materials.len().max(1));
         let mut slots_vec: Vec<Option<String>> = Vec::with_capacity(slot_count);
         for si in 0..slot_count {
+            let raw_mat = overrides.get(si).cloned().or_else(|| {
+                mesh_meta.get(mesh_path).and_then(|m| m.materials.get(si)).and_then(|sm| sm.material.clone())
+            });
+            // Explicitly respect invisible material slots (e.g. MI_Invisible) as `None` so sections aren't painted opaque.
+            if raw_mat.as_deref().is_some_and(|p| p.to_ascii_lowercase().contains("invisible")) {
+                slots_vec.push(None);
+                continue;
+            }
             let slot0_fallback = slots_vec.first().and_then(|s| s.clone());
-            let candidate = overrides
-                .get(si)
-                .cloned()
-                .or_else(|| {
-                    mesh_meta.get(mesh_path).and_then(|m| m.materials.get(si)).and_then(|sm| sm.material.clone())
-                })
+            let candidate = raw_mat
                 .filter(|p| skin_mat_paths.contains(p))
                 .map(|p| format!("{p}?ctx=skin"))
                 .or(slot0_fallback)
                 .or_else(|| fallback_skin_draw.clone());
             slots_vec.push(candidate);
         }
+        slots_vec
+    };
+
+    let make_skin_mesh = |mesh_path: &str, overrides: &[String]| -> SkinMesh {
+        let slots_vec = make_slot_mats(mesh_path, overrides);
+        let slot_count = slots_vec.len();
         SkinMesh {
             skinned: vec![true; slot_count],
             red: slots_vec.clone(),
@@ -1799,6 +2306,7 @@ fn build_fighter_entry(
     for sk in skins {
         let Some(body_path) = primary_body_mesh_for(sk) else { continue };
         let body_name = asset_short(&body_path).to_owned();
+        let body_bones = mesh_meta.get(&body_path).map_or(0, |m| m.ref_skeleton.bones.len());
         let mut look_subs = Vec::new();
         let mut per_mesh = IndexMap::new();
 
@@ -1812,7 +2320,7 @@ fn build_fighter_entry(
         per_mesh.insert(String::new(), make_skin_mesh(&body_path, body_overrides));
 
         for (sub_key, (sub_path, sub_mats)) in &sk.sub_meshes {
-            if is_visible_submesh(sub_key, sub_path, mesh_meta) {
+            if is_body_compatible_submesh(sub_key, sub_path, body_bones, mesh_meta) {
                 look_subs.push(SubMesh {
                     key: sub_key.clone(),
                     mesh: asset_short(sub_path).to_owned(),
@@ -1830,6 +2338,18 @@ fn build_fighter_entry(
         skin_slots.insert(sk.asset_name.clone(), per_mesh);
     }
 
+    // Populate `"actors"` for every converted SkeletalMesh so `AnimNotify_SubMeshSpawn_C` (440-bone Bat/Demon form +
+    // Wings) and `CustomProjectileA_C` / `CustomProjectileB_C` (Stake / Amp) preload and render with real materials!
+    let mut actors: IndexMap<String, serde_json::Value> = IndexMap::new();
+    let default_skin = &skins[0];
+    for mp in mesh_meta.keys() {
+        let short = asset_short(mp).to_owned();
+        let overrides =
+            default_skin.sub_meshes.values().find(|(p, _)| p == mp).map(|(_, mats)| mats.as_slice()).unwrap_or(&[]);
+        let mats = make_slot_mats(mp, overrides);
+        actors.insert(short, serde_json::json!({ "mesh": mp, "materials": mats }));
+    }
+
     let entry = serde_json::json!({
         "key": char_key,
         "bindVersion": FIGHTER_BIND_VERSION,
@@ -1838,6 +2358,7 @@ fn build_fighter_entry(
         "culture": GAME_CULTURE,
         "looks": looks,
         "skinSlots": skin_slots,
+        "actors": actors,
     });
     serde_json::to_vec(&entry).map_err(|e| format!("serialize fighter entry: {e}"))
 }
@@ -2162,7 +2683,12 @@ fn ue_f64(v: Option<&UeValue>, default: f64) -> f64 {
     }
 }
 
-fn parse_ue_montage(object_path: &str, props: &IndexMap<String, UeValue>) -> Option<DecodedMontage> {
+fn parse_ue_montage(
+    object_path: &str,
+    props: &IndexMap<String, UeValue>,
+    inner_by_path: &IndexMap<String, (String, IndexMap<String, UeValue>)>,
+    external_collider_sets: &IndexMap<String, Vec<Ue5Collider>>,
+) -> Option<DecodedMontage> {
     let asset_name = asset_short(object_path).to_owned();
     let rate_scale = ue_f64(props.get("RateScale"), 1.0).max(0.05);
     let mut segments = Vec::new();
@@ -2205,31 +2731,8 @@ fn parse_ue_montage(object_path: &str, props: &IndexMap<String, UeValue>) -> Opt
         }
     }
 
-    let mut hitbox_windows = Vec::new();
-    if let Some(notifies) = props.get("Notifies").and_then(UeValue::as_array) {
-        for n in notifies.iter().filter_map(UeValue::as_struct) {
-            let cls = n
-                .get("NotifyStateClass")
-                .or_else(|| n.get("Notify"))
-                .and_then(UeValue::as_object_path)
-                .unwrap_or_default();
-            if !cls.to_ascii_lowercase().contains("hitbox") {
-                continue;
-            }
-            let seg_begin = ue_f64(n.get("SegmentBeginTime"), 0.0);
-            let link_val = ue_f64(n.get("LinkValue"), f64::NAN);
-            let t0 = if link_val.is_finite() {
-                link_val
-            } else {
-                ue_f64(n.get("Time"), ue_f64(n.get("TriggerTimeOffset"), 0.0)) + seg_begin
-            }
-            .clamp(0.0, length);
-            let dur = ue_f64(n.get("Duration"), 0.1).max(0.04);
-            hitbox_windows.push((t0, dur));
-        }
-    }
-
-    Some(DecodedMontage { asset_name, length, rate_scale, segments, sections, hitbox_windows })
+    let combat = decode_montage_combat_notifies(props, length, inner_by_path, external_collider_sets);
+    Some(DecodedMontage { asset_name, length, rate_scale, segments, sections, combat })
 }
 
 fn pick_best_montage<'a>(montages: &'a [DecodedMontage], query: &str) -> Option<&'a DecodedMontage> {
@@ -2497,5 +3000,64 @@ mod tests {
         assert_eq!(derive_roster_key("Marceline the Vampire Queen", "C031"), "marceline");
         assert_eq!(derive_roster_key("Samurai Jack", "C032"), "samurai");
         assert_eq!(derive_roster_key("", "C031"), "c031");
+    }
+
+    #[test]
+    fn submesh_filters_reject_mismatched_skeleton_wings_and_hide_alt_faces_and_guitar() {
+        let mut meta = IndexMap::new();
+        let mk_mesh = |path: &str, bones: usize| UeSkeletalMesh {
+            path: path.into(),
+            ref_skeleton: UeReferenceSkeleton {
+                bones: (0..bones).map(|i| format!("b{i}")).collect(),
+                parents: vec![-1; bones],
+                pose: vec![0.0; bones * 10],
+            },
+            lods: vec![mvs_iostore::assets::UeSkelMeshLod::default()],
+            ..Default::default()
+        };
+        meta.insert("/C031/C031_Wings_SkelMesh.C031_Wings_SkelMesh".into(), mk_mesh("wings", 440));
+        meta.insert("/C031/C031_B_SkelMesh.C031_B_SkelMesh".into(), mk_mesh("bat", 440));
+        meta.insert("/C031/C031_Bass_SkelMesh.C031_Bass_SkelMesh".into(), mk_mesh("bass", 543));
+        meta.insert("/C031/C031_Eyes_SkelMesh.C031_Eyes_SkelMesh".into(), mk_mesh("eyes", 543));
+        meta.insert("/C031/C031_EyesSlits_SkelMesh.C031_EyesSlits_SkelMesh".into(), mk_mesh("eyesSlits", 543));
+
+        // 440-bone Wings and BatMesh MUST be rejected from the 543-bone human body!
+        assert!(!is_body_compatible_submesh("wings", "/C031/C031_Wings_SkelMesh.C031_Wings_SkelMesh", 543, &meta));
+        assert!(!is_body_compatible_submesh("BatMesh", "/C031/C031_B_SkelMesh.C031_B_SkelMesh", 543, &meta));
+        // 543-bone Guitar & facial submeshes are body-compatible...
+        assert!(is_body_compatible_submesh("Guitar", "/C031/C031_Bass_SkelMesh.C031_Bass_SkelMesh", 543, &meta));
+        assert!(is_body_compatible_submesh("eyes", "/C031/C031_Eyes_SkelMesh.C031_Eyes_SkelMesh", 543, &meta));
+        assert!(is_body_compatible_submesh(
+            "eyesSlits",
+            "/C031/C031_EyesSlits_SkelMesh.C031_EyesSlits_SkelMesh",
+            543,
+            &meta
+        ));
+        // ...but ONLY default eyes & browsSmall start visible at idle!
+        assert!(!starts_hidden_submesh("eyes", "/C031/C031_Eyes_SkelMesh.C031_Eyes_SkelMesh"));
+        assert!(!starts_hidden_submesh("browsSmall", "/C031/C031_BrowsSmall_SkelMesh.C031_BrowsSmall_SkelMesh"));
+        assert!(starts_hidden_submesh("Guitar", "/C031/C031_Bass_SkelMesh.C031_Bass_SkelMesh"));
+        assert!(starts_hidden_submesh("eyesSlits", "/C031/C031_EyesSlits_SkelMesh.C031_EyesSlits_SkelMesh"));
+        assert!(starts_hidden_submesh("fangs", "/C031/C031_Fangs_SkelMesh.C031_Fangs_SkelMesh"));
+        assert!(starts_hidden_submesh("browsLarge", "/C031/C031_BrowsLarge_SkelMesh.C031_BrowsLarge_SkelMesh"));
+    }
+
+    #[test]
+    fn maps_clip_guitar_spans_through_montage_segments() {
+        let segs = vec![Segment {
+            anim: "C031_Attack_Neutral".into(),
+            anim_type: "AnimSequence".into(),
+            start: 0.1,
+            a0: 0.2,
+            a1: 1.0,
+            rate: 2.0,
+            loops: 1.0,
+        }];
+        let mut wins = IndexMap::new();
+        wins.insert("C031_Attack_Neutral".into(), vec![(0.4, 0.8)]);
+        let mapped = map_clip_spans_to_montage(&segs, &wins, 1.0);
+        assert_eq!(mapped.len(), 1);
+        assert!((mapped[0].0 - 0.2).abs() < 1e-6);
+        assert!((mapped[0].1 - 0.2).abs() < 1e-6);
     }
 }
