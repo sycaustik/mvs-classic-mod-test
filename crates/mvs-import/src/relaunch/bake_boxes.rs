@@ -29,12 +29,20 @@ pub struct BakeShapeDef {
 pub struct BakedBoxes {
     pub index: BoxIndex,
     pub data: Vec<f32>,
-    /// Per clip asset name: time intervals `(t_start, t_end)` where the weapon/guitar bone is actively held (not
-    /// parked on the floor or scaled to zero).
+    /// Per clip asset name: time intervals `(t_start, t_end)` where the weapon/guitar bone is actively held (driven by
+    /// `show_Bass` / `show_Marceline_Bass` curves when present, else bone position).
     pub guitar_windows: IndexMap<String, Vec<(f64, f64)>>,
-    /// Per clip asset name: time intervals `(t_start, t_end)` where the rig transforms into Demon/Bat proportions
-    /// (stretched skeleton limbs/height, scaled bones, or explicit bat/demon curve).
+    /// Per clip asset name: time intervals `(t_start, t_end)` where Demon/Bat Form is active (driven by `showBat` /
+    /// `showMarceline` curves when present, else rig stretch).
     pub demon_windows: IndexMap<String, Vec<(f64, f64)>>,
+    /// Per clip asset name: time intervals `(t_start, t_end)` where `showWings` is active.
+    pub wings_windows: IndexMap<String, Vec<(f64, f64)>>,
+    /// Per clip asset name: time intervals `(t_start, t_end)` where held Stake 1 (`show_Marceline_Stake1`) is visible.
+    pub stake1_windows: IndexMap<String, Vec<(f64, f64)>>,
+    /// Per clip asset name: time intervals `(t_start, t_end)` where held Stake 2 (`show_Marceline_Stake2`) is visible.
+    pub stake2_windows: IndexMap<String, Vec<(f64, f64)>>,
+    /// Per clip asset name: time intervals `(t_start, t_end)` where Amp Speakers (`show_Marceline_Speakers`) are visible.
+    pub speaker_windows: IndexMap<String, Vec<(f64, f64)>>,
     pub guitar_bone: Option<String>,
     pub idle_guitar_pos: [f64; 3],
     pub idle_guitar_scale: f64,
@@ -228,6 +236,88 @@ fn find_bone_fuzzy(bones: &[String], exact: &[&str], contains: &[&str]) -> Optio
         }
     }
     None
+}
+
+/// Resolves a UE5 collider bone or socket name (such as `"__COM__"`, `"fml_un_R_wristSocket"`, `"L_Hand"`,
+/// `"R_Foot"`, `"Guitar"`, or `"Head"`) onto the body skeleton. Never silently drops an unrecognized socket to
+/// floor-level `Root` — falls back to `COM` when present.
+pub(crate) fn resolve_ue5_bone_or_socket(
+    bones: &[String],
+    query: &str,
+    com_idx: Option<usize>,
+    guitar_idx: Option<usize>,
+    root_idx: usize,
+) -> usize {
+    let q = query.trim();
+    if q.eq_ignore_ascii_case("root") {
+        return root_idx;
+    }
+    if q == "__COM__" {
+        return com_idx.unwrap_or(root_idx);
+    }
+    if let Some(i) = find_bone_ci(bones, q) {
+        return i;
+    }
+    // Strip common UE5 socket suffixes (`fml_un_R_wristSocket` -> `fml_un_R_wrist`).
+    let ql = q.to_ascii_lowercase();
+    for suffix in ["_socket", "socket", "_att", "att", "_sock", "sock"] {
+        if let Some(stem) = ql.strip_suffix(suffix) {
+            let trimmed = stem.trim_end_matches('_');
+            if !trimmed.is_empty()
+                && let Some(i) = find_bone_ci(bones, trimmed)
+            {
+                return i;
+            }
+        }
+    }
+    if ql.contains("guitar") || ql.contains("bass") || ql.contains("axe") || ql.contains("weapon") {
+        if let Some(gi) = guitar_idx {
+            return gi;
+        }
+        if let Some(i) = find_bone_fuzzy(bones, &["fml_un_R_wrist", "hand_r"], &["r_wrist", "r_hand"]) {
+            return i;
+        }
+    }
+    if (ql.contains("l_hand") || ql.contains("hand_l") || ql.contains("left_hand") || ql.contains("l_wrist"))
+        && let Some(i) = find_bone_fuzzy(bones, &["fml_un_L_wrist", "hand_l"], &["l_wrist", "l_hand"])
+    {
+        return i;
+    }
+    if (ql.contains("r_hand") || ql.contains("hand_r") || ql.contains("right_hand") || ql.contains("r_wrist"))
+        && let Some(i) = find_bone_fuzzy(bones, &["fml_un_R_wrist", "hand_r"], &["r_wrist", "r_hand"])
+    {
+        return i;
+    }
+    if (ql.contains("l_foot") || ql.contains("foot_l") || ql.contains("left_foot") || ql.contains("l_ankle"))
+        && let Some(i) = find_bone_fuzzy(bones, &["fml_un_L_ankle", "foot_l"], &["l_ankle", "l_foot"])
+    {
+        return i;
+    }
+    if (ql.contains("r_foot") || ql.contains("foot_r") || ql.contains("right_foot") || ql.contains("r_ankle"))
+        && let Some(i) = find_bone_fuzzy(bones, &["fml_un_R_ankle", "foot_r"], &["r_ankle", "r_foot"])
+    {
+        return i;
+    }
+    if (ql.contains("head") || ql.contains("mouth") || ql.contains("fang") || ql.contains("bite"))
+        && let Some(i) = find_bone_fuzzy(bones, &["fml_un_C_head", "head"], &["c_head", "head"])
+    {
+        return i;
+    }
+    if (ql.contains("chest") || ql.contains("spine"))
+        && let Some(i) = find_bone_fuzzy(bones, &["fml_un_C_spine_c", "fml_un_C_spine_b"], &["spine_c", "spine"])
+    {
+        return i;
+    }
+    if ql.contains("pelvis") || ql.contains("hip") || ql.contains("com") || ql.contains("body") || ql.contains("torso")
+    {
+        if let Some(c) = com_idx {
+            return c;
+        }
+        if let Some(i) = find_bone_fuzzy(bones, &["fml_un_C_pelvis", "pelvis"], &["pelvis", "hips"]) {
+            return i;
+        }
+    }
+    com_idx.unwrap_or(root_idx)
 }
 
 fn shape_floats(sh: &BoxShape) -> usize {
@@ -474,6 +564,9 @@ pub fn build_default_shapes(
         capsule: false,
         abs_scale: false,
     });
+    let root_idx = find_bone_ci(bones, "Root").unwrap_or(0);
+    let com_idx = find_bone_ci(bones, &com);
+    let g_idx = find_bone_ci(bones, &g_bone);
     let mut socket_bones: Vec<String> = vec![r_wrist, l_wrist, head, com, g_bone];
     for s in extra_sockets {
         if !s.is_empty() && s != "None" && !socket_bones.iter().any(|b| b.eq_ignore_ascii_case(s)) {
@@ -481,8 +574,8 @@ pub fn build_default_shapes(
         }
     }
     for sb in socket_bones {
-        if let Some(idx) = find_bone_ci(bones, &sb) {
-            let real_bone = bones[idx].clone();
+        let idx = resolve_ue5_bone_or_socket(bones, &sb, com_idx, g_idx, root_idx);
+        if let Some(real_bone) = bones.get(idx).cloned() {
             let sock_name = format!("socket:{sb}");
             if !out.iter().any(|x| x.name.eq_ignore_ascii_case(&sock_name)) {
                 out.push(BakeShapeDef {
@@ -530,8 +623,10 @@ pub fn bake_relaunch_boxes(
     let l_wrist_idx = find_bone_fuzzy(&body_sk.bones, &["fml_un_L_wrist", "hand_l"], &["l_wrist", "l_hand"]);
     let guitar_idx = guitar_bone.and_then(|g| find_bone_ci(&body_sk.bones, g));
 
-    let shape_bones: Vec<usize> =
-        shapes.iter().map(|s| find_bone_ci(&body_sk.bones, &s.bone).unwrap_or(root_idx)).collect();
+    let shape_bones: Vec<usize> = shapes
+        .iter()
+        .map(|s| resolve_ue5_bone_or_socket(&body_sk.bones, &s.bone, com_idx, guitar_idx, root_idx))
+        .collect();
 
     let mut needed = shape_bones.clone();
     needed.push(root_idx);
@@ -772,6 +867,10 @@ pub fn bake_relaunch_boxes(
     let mut data: Vec<f32> = Vec::new();
     let mut guitar_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
     let mut demon_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
+    let mut wings_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
+    let mut stake1_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
+    let mut stake2_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
+    let mut speaker_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
     let mut sample_curves: Vec<String> = Vec::new();
 
     // Bake a clean single-frame rest fallback once in case any animation belongs to a different skeleton (e.g. Bat).
@@ -836,35 +935,89 @@ pub fn bake_relaunch_boxes(
             }
         }
 
-        // Check whether the clip carries an explicit guitar/bass or demon/bat visibility curve.
-        // Never use bare substring `"bat"` (matches `"combat"`!) or `"vamp"` (matches vampire morphs on normal clips!).
-        let guitar_curve_name: Option<String> = clip
-            .curve_names()
+        // Match exact UE5 visibility curves (`show_Bass`, `show_Marceline_Bass`, `showBat`, `showMarceline`,
+        // `showWings`, `show_Marceline_Stake1`, `show_Marceline_Stake2`, `show_Marceline_Speakers`).
+        // Never match bare `"bat"` (matches `"combat"`!) or `"axpropbackprop"`.
+        let curves = clip.curve_names().to_vec();
+        let guitar_curves: Vec<String> = curves
             .iter()
-            .find(|c| {
+            .filter(|c| {
                 let l = c.to_ascii_lowercase();
-                l.contains("guitar") || l.contains("bass") || l.contains("axe")
+                !l.contains("backprop")
+                    && (l == "show_bass"
+                        || l == "show_marceline_bass"
+                        || l == "showbass"
+                        || l == "showguitar"
+                        || l == "show_guitar"
+                        || (l.contains("show") && (l.contains("bass") || l.contains("guitar"))))
             })
-            .cloned();
-        let demon_curve_name: Option<String> = clip
-            .curve_names()
+            .cloned()
+            .collect();
+        let bat_curves: Vec<String> = curves
             .iter()
-            .find(|c| {
+            .filter(|c| {
                 let l = c.to_ascii_lowercase();
-                l.contains("bat_form")
+                l == "showbat"
+                    || l == "show_bat"
+                    || l.contains("bat_form")
                     || l.contains("batform")
                     || l.contains("demon_form")
                     || l.contains("demonform")
                     || l.contains("monster_form")
                     || l.contains("monsterform")
-                    || l.contains("wings_vis")
                     || l.contains("bat_vis")
                     || l.contains("demon_vis")
             })
+            .cloned()
+            .collect();
+        let human_curve: Option<String> = curves
+            .iter()
+            .find(|c| {
+                let l = c.to_ascii_lowercase();
+                l == "showmarceline" || l == "show_marceline"
+            })
             .cloned();
+        let wings_curves: Vec<String> = curves
+            .iter()
+            .filter(|c| {
+                let l = c.to_ascii_lowercase();
+                l == "showwings" || l == "show_wings" || l.contains("wings_vis")
+            })
+            .cloned()
+            .collect();
+        let stake1_curves: Vec<String> = curves
+            .iter()
+            .filter(|c| {
+                let l = c.to_ascii_lowercase();
+                l.contains("show") && l.contains("stake1")
+            })
+            .cloned()
+            .collect();
+        let stake2_curves: Vec<String> = curves
+            .iter()
+            .filter(|c| {
+                let l = c.to_ascii_lowercase();
+                l.contains("show") && l.contains("stake2")
+            })
+            .cloned()
+            .collect();
+        let speaker_curves: Vec<String> = curves
+            .iter()
+            .filter(|c| {
+                let l = c.to_ascii_lowercase();
+                l.contains("show") && (l.contains("speaker") || l.contains("amp"))
+            })
+            .cloned()
+            .collect();
+
+        let has_exact_demon_curve = !bat_curves.is_empty() || human_curve.is_some();
 
         let mut active_frames = Vec::with_capacity(nf);
         let mut demon_frames = Vec::with_capacity(nf);
+        let mut wings_frames = Vec::with_capacity(nf);
+        let mut stake1_frames = Vec::with_capacity(nf);
+        let mut stake2_frames = Vec::with_capacity(nf);
+        let mut speaker_frames = Vec::with_capacity(nf);
         let mut row = vec![0f32; stride];
         for f in 0..nf {
             let t = if nf > 1 { (f as f64 / (nf - 1) as f64) * length } else { 0.0 };
@@ -885,8 +1038,11 @@ pub fn bake_relaunch_boxes(
             );
             data.extend_from_slice(&row);
 
-            let is_guitar_active = if let Some(ref cn) = guitar_curve_name {
-                clip.curve(cn, t + 1e-6).unwrap_or(0.0) > 0.5
+            let any_on =
+                |list: &[String]| -> bool { list.iter().any(|cn| clip.curve(cn, t + 1e-6).unwrap_or(0.0) > 0.5) };
+
+            let is_guitar_active = if !guitar_curves.is_empty() {
+                any_on(&guitar_curves)
             } else if let Some(gi) = guitar_idx {
                 let g3 = gi * 3;
                 let gx = wt[g3];
@@ -904,20 +1060,62 @@ pub fn bake_relaunch_boxes(
             };
             active_frames.push((t, is_guitar_active));
 
-            let (fh, fa, _fscale) = body_metrics(&wt, &ws);
-            let demon_curve_on =
-                demon_curve_name.as_deref().is_some_and(|cn| clip.curve(cn, t + 1e-6).unwrap_or(0.0) > 0.5);
-            let is_demon = demon_curve_on || is_demon_frame(idle_body_height, idle_arm_span, fh, fa);
+            let is_demon = if has_exact_demon_curve {
+                let bat_on = any_on(&bat_curves);
+                let human_hidden =
+                    human_curve.as_deref().is_some_and(|hc| clip.curve(hc, t + 1e-6).is_some_and(|v| v < 0.5));
+                bat_on || human_hidden
+            } else {
+                let (fh, fa, _fscale) = body_metrics(&wt, &ws);
+                is_demon_frame(idle_body_height, idle_arm_span, fh, fa)
+            };
             demon_frames.push((t, is_demon));
+
+            if !wings_curves.is_empty() {
+                wings_frames.push((t, any_on(&wings_curves)));
+            }
+            if !stake1_curves.is_empty() {
+                stake1_frames.push((t, any_on(&stake1_curves)));
+            }
+            if !stake2_curves.is_empty() {
+                stake2_frames.push((t, any_on(&stake2_curves)));
+            }
+            if !speaker_curves.is_empty() {
+                speaker_frames.push((t, any_on(&speaker_curves)));
+            }
         }
 
         let g_spans = collapse_spans(&active_frames, length, 0.03);
         if !g_spans.is_empty() {
             guitar_windows.insert(clip_name.clone(), g_spans);
         }
-        let d_spans = collapse_spans(&demon_frames, length, 0.10);
+        let d_spans = collapse_spans(&demon_frames, length, if has_exact_demon_curve { 0.03 } else { 0.10 });
         if !d_spans.is_empty() {
             demon_windows.insert(clip_name.clone(), d_spans);
+        }
+        if !wings_frames.is_empty() {
+            let spans = collapse_spans(&wings_frames, length, 0.03);
+            if !spans.is_empty() {
+                wings_windows.insert(clip_name.clone(), spans);
+            }
+        }
+        if !stake1_frames.is_empty() {
+            let spans = collapse_spans(&stake1_frames, length, 0.03);
+            if !spans.is_empty() {
+                stake1_windows.insert(clip_name.clone(), spans);
+            }
+        }
+        if !stake2_frames.is_empty() {
+            let spans = collapse_spans(&stake2_frames, length, 0.03);
+            if !spans.is_empty() {
+                stake2_windows.insert(clip_name.clone(), spans);
+            }
+        }
+        if !speaker_frames.is_empty() {
+            let spans = collapse_spans(&speaker_frames, length, 0.03);
+            if !spans.is_empty() {
+                speaker_windows.insert(clip_name.clone(), spans);
+            }
         }
 
         anims.insert(
@@ -944,6 +1142,10 @@ pub fn bake_relaunch_boxes(
         data,
         guitar_windows,
         demon_windows,
+        wings_windows,
+        stake1_windows,
+        stake2_windows,
+        speaker_windows,
         guitar_bone: guitar_idx.map(|i| body_sk.bones[i].clone()),
         idle_guitar_pos,
         idle_guitar_scale,
@@ -1198,5 +1400,29 @@ mod tests {
         assert!(baked.index.shapes.iter().any(|s| s.kind == BoxKind::Hit));
         assert!(baked.index.shapes.iter().any(|s| s.kind == BoxKind::Socket));
         assert!(baked.index.shapes.iter().filter(|s| s.kind == BoxKind::Hit).all(|s| !s.capsule));
+    }
+
+    #[test]
+    fn resolves_ue5_socket_names_to_body_bones() {
+        let bones: Vec<String> = [
+            "Root",
+            "fml_un_COM",
+            "fml_un_C_head",
+            "fml_un_R_wrist",
+            "fml_un_L_wrist",
+            "fml_un_R_ankle",
+            "fml_un_L_ankle",
+            "bass3",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(resolve_ue5_bone_or_socket(&bones, "fml_un_R_wristSocket", Some(1), Some(7), 0), 3);
+        assert_eq!(resolve_ue5_bone_or_socket(&bones, "L_Hand", Some(1), Some(7), 0), 4);
+        assert_eq!(resolve_ue5_bone_or_socket(&bones, "R_Foot", Some(1), Some(7), 0), 5);
+        assert_eq!(resolve_ue5_bone_or_socket(&bones, "Guitar", Some(1), Some(7), 0), 7);
+        assert_eq!(resolve_ue5_bone_or_socket(&bones, "__COM__", Some(1), Some(7), 0), 1);
+        assert_eq!(resolve_ue5_bone_or_socket(&bones, "UnknownSocket", Some(1), Some(7), 0), 1);
+        assert_eq!(resolve_ue5_bone_or_socket(&bones, "Root", Some(1), Some(7), 0), 0);
     }
 }

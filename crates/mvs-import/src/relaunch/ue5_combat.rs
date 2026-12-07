@@ -31,17 +31,27 @@ pub fn fixed_point(v: Option<&UeValue>) -> Option<f64> {
             // Bare PfgFixedPoint fields (like `X`/`Y` inside `FPfgFixedVector2D`) are stored directly as Q32.32 i64.
             if raw.abs() > 1_000_000 { Some((*raw as f64) / Q32_32) } else { Some(*raw as f64) }
         }
+        UeValue::UInt(raw) => {
+            let signed = *raw as i64;
+            if signed.abs() > 1_000_000 { Some((signed as f64) / Q32_32) } else { Some(signed as f64) }
+        }
         UeValue::Float(f) if f.is_finite() => Some(f64::from(*f)),
         UeValue::Double(d) if d.is_finite() => Some(*d),
         _ => None,
     }
 }
 
-/// Decodes a UE5 `FPfgFixedVector2D` (`Struct { X, Y }`) or `FVector` into `(x, y)` floats.
+/// Decodes a UE5 `FPfgFixedVector2D` (`Struct { X, Y }`) or 3D `FVector` (`Struct { X, Y, Z }`) into 2D fighting-plane
+/// `(forward, up)` floats.
 pub fn fixed_vec2(v: Option<&UeValue>) -> Option<(f64, f64)> {
     let s = v?.as_struct()?;
     let x = fixed_point(s.get("X")).unwrap_or(0.0);
     let y = fixed_point(s.get("Y")).unwrap_or(0.0);
+    if let Some(z) = fixed_point(s.get("Z")) {
+        // 3D FVector in UE space: Z is vertical up; horizontal forward is X (or Y if X is zero).
+        let fwd = if x.abs() > 1e-4 { x } else { y };
+        return Some((fwd, z));
+    }
     Some((x, y))
 }
 
@@ -53,6 +63,7 @@ pub struct Ue5Collider {
     pub half_x: f64,
     pub half_height: f64,
     pub capsule: bool,
+    pub raw_fields: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -173,82 +184,182 @@ fn norm_dir2(x: f64, y: f64) -> Option<(f64, f64)> {
     if len.is_finite() && len > 1e-4 { Some((x / len, y / len)) } else { None }
 }
 
+fn read_bone_or_socket(st: &IndexMap<String, UeValue>) -> Option<String> {
+    const KEYS: &[&str] = &[
+        "BoneName",
+        "SocketName",
+        "AttachSocketName",
+        "AttachSocket",
+        "AttachBone",
+        "ParentSocketName",
+        "ParentSocket",
+        "TrackedSocket",
+        "TrackedBone",
+        "AttachedSocketName",
+        "AttachedBoneName",
+        "FollowSocket",
+        "FollowBone",
+        "BoneOrSocketName",
+        "Socket",
+        "Bone",
+        "AttachName",
+    ];
+    if let Some(s) = struct_get_ci(st, KEYS).and_then(UeValue::as_str).filter(|s| !s.is_empty() && *s != "None") {
+        return Some(s.to_owned());
+    }
+    // Catch any other UE5 socket/bone name property (e.g. `SocketOverride`, `TargetSocket`) without matching booleans.
+    for (k, v) in st {
+        let kl = k.to_ascii_lowercase();
+        if (kl.contains("socket") || kl.contains("bone"))
+            && !kl.starts_with('b')
+            && let Some(s) = v.as_str().filter(|s| !s.is_empty() && *s != "None")
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+fn read_collider_offset(st: &IndexMap<String, UeValue>) -> Option<(f64, f64)> {
+    const PRIMARY: &[&str] =
+        &["RelativeOffset", "Offset", "RelativeLocation", "Center", "Location", "Position", "Pivot", "LocalOffset"];
+    if let Some(v) = fixed_vec2(struct_get_ci(st, PRIMARY))
+        && (v.0.abs() > 1e-4 || v.1.abs() > 1e-4)
+    {
+        return Some(v);
+    }
+    if let Some(v) = fixed_vec2(struct_get_ci(st, &["WorldOffset"]))
+        && (v.0.abs() > 1e-4 || v.1.abs() > 1e-4)
+    {
+        return Some(v);
+    }
+    fixed_vec2(struct_get_ci(st, PRIMARY)).or_else(|| fixed_vec2(struct_get_ci(st, &["WorldOffset"])))
+}
+
 /// Recursively extracts UE5 `FPfgCollider2D` / `PfgColliderSet` shapes from an inline property or external asset props.
 pub fn extract_colliders_from_value(
     v: &UeValue,
     external_sets: &IndexMap<String, Vec<Ue5Collider>>,
     out: &mut Vec<Ue5Collider>,
 ) {
+    extract_colliders_rec(v, external_sets, None, (0.0, 0.0), out);
+}
+
+fn extract_colliders_rec(
+    v: &UeValue,
+    external_sets: &IndexMap<String, Vec<Ue5Collider>>,
+    parent_bone: Option<&str>,
+    parent_off: (f64, f64),
+    out: &mut Vec<Ue5Collider>,
+) {
     if let Some(path) = v.as_object_path() {
         let short = path.rsplit(['.', '/']).next().unwrap_or(&path).to_ascii_lowercase();
         if let Some(list) = external_sets.get(&path.to_ascii_lowercase()).or_else(|| external_sets.get(&short)) {
-            out.extend(list.iter().cloned());
+            for c in list {
+                let mut cloned = c.clone();
+                if cloned.bone.is_none()
+                    && let Some(pb) = parent_bone
+                {
+                    cloned.bone = Some(pb.to_owned());
+                }
+                if cloned.offset[0].abs() < 1e-4 && cloned.offset[2].abs() < 1e-4 {
+                    cloned.offset[0] = (cloned.offset[0] + parent_off.0).clamp(-220.0, 220.0);
+                    cloned.offset[2] = (cloned.offset[2] + parent_off.1).clamp(-220.0, 220.0);
+                }
+                out.push(cloned);
+            }
         }
         return;
     }
     match v {
         UeValue::Array(arr) => {
             for item in arr {
-                extract_colliders_from_value(item, external_sets, out);
+                extract_colliders_rec(item, external_sets, parent_bone, parent_off, out);
             }
         }
         UeValue::Struct(st) => {
+            let local_bone = read_bone_or_socket(st);
+            let eff_bone = local_bone.as_deref().or(parent_bone);
+            let local_off = read_collider_offset(st);
+            let eff_off = match local_off {
+                Some(lo) if lo.0.abs() > 1e-4 || lo.1.abs() > 1e-4 => lo,
+                _ => parent_off,
+            };
+
             let radius = fixed_point(struct_get_ci(st, &["Radius", "SphereRadius", "CapsuleRadius", "InnerRadius"]))
                 .or_else(|| fixed_point(struct_get_ci(st, &["Diameter"])).map(|d| d * 0.5));
-            let ext_vec = fixed_vec2(struct_get_ci(
-                st,
-                &["Extents", "HalfExtents", "BoxExtents", "Size", "Dimensions", "HalfSize"],
-            ));
+            let dim_val = struct_get_ci(st, &["Dimensions", "Extents", "HalfExtents", "BoxExtents", "HalfSize"]);
+            let full_size_val = struct_get_ci(st, &["Size", "BoxSize"]);
+            let ext_is_half = dim_val.is_some();
+            let ext_vec = fixed_vec2(dim_val.or(full_size_val));
             let width =
                 fixed_point(struct_get_ci(st, &["Width", "ExtentX", "BoxWidth"])).or_else(|| ext_vec.map(|e| e.0));
             let height =
                 fixed_point(struct_get_ci(st, &["Height", "HalfHeight", "CapsuleHalfHeight", "ExtentY", "BoxHeight"]))
                     .or_else(|| ext_vec.map(|e| e.1));
 
-            if radius.is_some() || (width.is_some() && height.is_some()) {
-                let hx = width.map(|w| (w * 0.5).clamp(14.0, 150.0));
-                let hy = height.map(|h| {
-                    // `HalfHeight` / `CapsuleHalfHeight` / `ExtentY` are already half-extents; plain `Height` is full.
-                    let is_half =
-                        struct_get_ci(st, &["HalfHeight", "CapsuleHalfHeight", "ExtentY", "HalfSize", "HalfExtents"])
-                            .is_some();
-                    (if is_half { h } else { h * 0.5 }).clamp(14.0, 160.0)
+            if radius.is_some() || width.is_some() || height.is_some() {
+                let scale_xy = fixed_vec2(struct_get_ci(st, &["RelativeScale", "Scale", "WorldScale"]))
+                    .map(|(sx, sy)| {
+                        let sx = if sx.abs() > 1e-3 { sx.abs().clamp(0.25, 4.0) } else { 1.0 };
+                        let sy = if sy.abs() > 1e-3 { sy.abs().clamp(0.25, 4.0) } else { 1.0 };
+                        (sx, sy)
+                    })
+                    .unwrap_or((1.0, 1.0));
+                let shape_ty = struct_get_ci(st, &["Type", "ShapeType"])
+                    .and_then(UeValue::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_circle = shape_ty.contains("circle") || shape_ty.contains("sphere");
+
+                // UE5 `FPfgCollider2D::Dimensions` / `Extents` / `HalfExtents` are ALREADY half-extents!
+                let width_is_half =
+                    ext_is_half || struct_get_ci(st, &["ExtentX", "HalfWidth", "HalfSize", "HalfExtents"]).is_some();
+                let height_is_half = ext_is_half
+                    || struct_get_ci(st, &["HalfHeight", "CapsuleHalfHeight", "ExtentY", "HalfSize", "HalfExtents"])
+                        .is_some();
+
+                let raw_hx = width.filter(|w| w.abs() > 1e-3).map(|w| {
+                    let h = if width_is_half { w.abs() } else { w.abs() * 0.5 };
+                    (h * scale_xy.0).clamp(22.0, 150.0)
                 });
+                let raw_hy = height.filter(|h| h.abs() > 1e-3).map(|h| {
+                    let hh = if height_is_half { h.abs() } else { h.abs() * 0.5 };
+                    (hh * scale_xy.1).clamp(22.0, 160.0)
+                });
+                let (hx, hy) = if is_circle {
+                    let cr = radius.or(raw_hx).or(raw_hy).unwrap_or(42.0).clamp(22.0, 90.0);
+                    (Some(cr), Some(cr))
+                } else {
+                    (raw_hx, raw_hy)
+                };
                 let r = radius
+                    .map(|rad| (rad.abs() * scale_xy.0.max(scale_xy.1)).clamp(22.0, 90.0))
                     .unwrap_or_else(|| match (hx, hy) {
                         (Some(x), Some(y)) => x.min(y),
                         (Some(x), None) => x,
                         (None, Some(y)) => y,
                         (None, None) => 42.0,
                     })
-                    .clamp(14.0, 95.0);
+                    .clamp(22.0, 90.0);
                 let half_x = hx.unwrap_or(r).clamp(r, 150.0);
                 let hh = hy.unwrap_or(r).clamp(r, 160.0);
                 let capsule = hh > r + 4.0 || half_x > r + 4.0;
-                let bone = struct_get_ci(
-                    st,
-                    &["BoneName", "SocketName", "AttachBone", "AttachSocket", "Bone", "Socket", "AttachName"],
-                )
-                .and_then(UeValue::as_str)
-                .filter(|s| !s.is_empty() && *s != "None")
-                .map(str::to_owned);
-                let off_xy = fixed_vec2(struct_get_ci(
-                    st,
-                    &["Offset", "RelativeLocation", "Center", "Location", "Position", "Pivot"],
-                ))
-                .unwrap_or((0.0, 0.0));
+                let keys_str = st.keys().cloned().collect::<Vec<_>>().join(",");
+                let ty_tag = if shape_ty.is_empty() { String::new() } else { format!(" ty={shape_ty}") };
                 out.push(Ue5Collider {
-                    bone,
-                    offset: [off_xy.0.clamp(-220.0, 220.0), 0.0, off_xy.1.clamp(-220.0, 220.0)],
+                    bone: eff_bone.map(str::to_owned),
+                    offset: [eff_off.0.clamp(-220.0, 220.0), 0.0, eff_off.1.clamp(-220.0, 220.0)],
                     radius: r,
                     half_x,
                     half_height: hh,
                     capsule,
+                    raw_fields: Some(format!("[{keys_str}]{ty_tag}")),
                 });
                 return;
             }
             for child in st.values() {
-                extract_colliders_from_value(child, external_sets, out);
+                extract_colliders_rec(child, external_sets, eff_bone, eff_off, out);
             }
         }
         _ => {}
@@ -390,16 +501,30 @@ pub fn decode_montage_combat_notifies(
                     vacuum = Some(Ue5Vacuum { socket, offset, duration: vdur, strength: vstr });
                 }
 
+                let notify_bone = read_bone_or_socket(ip);
+                let notify_off = read_collider_offset(ip).unwrap_or((0.0, 0.0));
                 if let Some(cs) = struct_get_ci(
                     ip,
                     &["ColliderSet", "ColliderShapes", "Shapes", "Colliders", "HitboxShapes", "CollisionShapes"],
                 ) {
-                    extract_colliders_from_value(cs, external_collider_sets, &mut colliders);
+                    extract_colliders_rec(
+                        cs,
+                        external_collider_sets,
+                        notify_bone.as_deref(),
+                        notify_off,
+                        &mut colliders,
+                    );
                 }
                 if colliders.is_empty() {
                     for (k, val) in ip {
                         if !k.eq_ignore_ascii_case("HitboxData") {
-                            extract_colliders_from_value(val, external_collider_sets, &mut colliders);
+                            extract_colliders_rec(
+                                val,
+                                external_collider_sets,
+                                notify_bone.as_deref(),
+                                notify_off,
+                                &mut colliders,
+                            );
                         }
                     }
                 }
@@ -429,22 +554,50 @@ pub fn decode_montage_combat_notifies(
             let mut is_distance = is_dot;
             let mut stop_on_end = is_dot;
             if let Some(ip) = ip {
-                if let Some(lp) =
-                    struct_get_ci(ip, &["LaunchParameters", "MoveParameters"]).and_then(UeValue::as_struct)
-                {
-                    if let Some(v) = fixed_vec2(struct_get_ci(lp, &["Distance", "Displacement", "MoveVector"])) {
-                        vec_xy = v;
-                        is_distance = true;
-                    } else if let Some(v) = fixed_vec2(struct_get_ci(lp, &["Velocity", "LaunchVelocity", "Direction"]))
+                let mut scopes: Vec<&IndexMap<String, UeValue>> = Vec::with_capacity(4);
+                for key in ["LaunchParameters", "MoveParameters", "MoveCommand", "CommandData", "Parameters", "Data"] {
+                    if let Some(st) = struct_get_ci(ip, &[key]).and_then(UeValue::as_struct) {
+                        scopes.push(st);
+                    }
+                }
+                scopes.push(ip);
+                for lp in scopes {
+                    if let Some(v) = fixed_vec2(struct_get_ci(lp, &["Distance", "Displacement", "MoveVector"]))
+                        && (v.0.abs() > 1.0 || v.1.abs() > 1.0)
                     {
                         vec_xy = v;
+                        is_distance = true;
+                        break;
+                    }
+                    if let Some(v) = fixed_vec2(struct_get_ci(
+                        lp,
+                        &["Velocity", "LaunchVelocity", "MoveVelocity", "Impulse", "LaunchVector", "Direction"],
+                    )) && (v.0.abs() > 1e-3 || v.1.abs() > 1e-3)
+                    {
+                        // If a unit Direction vector is accompanied by Speed/LaunchSpeed, scale it!
+                        let mag = (v.0 * v.0 + v.1 * v.1).sqrt();
+                        let speed =
+                            fixed_point(struct_get_ci(lp, &["Speed", "LaunchSpeed", "MaxSpeed"])).unwrap_or(0.0);
+                        vec_xy = if mag <= 1.5 && speed.abs() > 1.0 { (v.0 * speed, v.1 * speed) } else { v };
                         is_distance = false;
-                    } else {
-                        let speed = fixed_point(struct_get_ci(lp, &["Speed", "LaunchSpeed"])).unwrap_or(0.0);
-                        if speed.abs() > 1.0 {
-                            vec_xy = (speed, 0.0);
+                        break;
+                    }
+                    let hspd = fixed_point(struct_get_ci(lp, &["HorizontalSpeed", "SpeedX", "ForwardSpeed"]));
+                    let vspd = fixed_point(struct_get_ci(lp, &["VerticalSpeed", "SpeedY", "UpSpeed"]));
+                    if hspd.is_some() || vspd.is_some() {
+                        let vx = hspd.unwrap_or(0.0);
+                        let vy = vspd.unwrap_or(0.0);
+                        if vx.abs() > 1.0 || vy.abs() > 1.0 {
+                            vec_xy = (vx, vy);
                             is_distance = false;
+                            break;
                         }
+                    }
+                    let speed = fixed_point(struct_get_ci(lp, &["Speed", "LaunchSpeed"])).unwrap_or(0.0);
+                    if speed.abs() > 1.0 {
+                        vec_xy = (speed, 0.0);
+                        is_distance = false;
+                        break;
                     }
                 }
                 if let Some(stop) = struct_get_ci(ip, &["EndMoveCommandOnNotifyEnd"]).and_then(UeValue::as_bool) {
@@ -608,12 +761,15 @@ pub fn build_hitframe_notify(
     let mut tags = Vec::new();
     for (ci, c) in hb.colliders.iter().enumerate() {
         let tag = format!("UE5Hit_{montage_key}_{hit_idx}_{ci}");
-        let bone_space = c.bone.is_some();
-        let bone = c.bone.clone().unwrap_or_else(|| "Root".into());
+        // UE5 `FPfgCollider2D` offsets are 2D fighting-plane `(fwd, up)` offsets around the tracked bone/socket
+        // position, so keep `bone_space = false` (tracks bone translation without wrist/foot roll skewing into depth).
+        // Unboned offsets <= 65 cm are relative to fighter COM rather than floor-level Root.
+        let bone_space = false;
+        let bone = c.bone.clone().unwrap_or_else(|| if c.offset[2] > 65.0 { "Root".into() } else { "__COM__".into() });
         // mvs-sim `BoxSampler::build` rejects `BoxKind::Hit` shapes with `capsule: true` unless they only overlap
         // `Pawn` (ignoring hurtboxes!). Decompose elongated capsules/boxes into 2-3 overlapping hit spheres sharing
         // `tag`, so every UE5 shape hits hurtboxes cleanly without failing `BoxSampler::new`.
-        let r = c.radius.clamp(14.0, 95.0);
+        let r = c.radius.clamp(22.0, 90.0);
         let horiz_span = (c.half_x - r).clamp(0.0, 90.0);
         let vert_span = (c.half_height - r).clamp(0.0, 90.0);
         let offsets: Vec<[f64; 3]> = if horiz_span > 6.0 && horiz_span >= vert_span {
@@ -1000,14 +1156,16 @@ mod tests {
                     half_x: 30.0,
                     half_height: 85.0,
                     capsule: true,
+                    raw_fields: None,
                 },
                 Ue5Collider {
                     bone: None,
-                    offset: [55.0, 0.0, 80.0],
+                    offset: [55.0, 0.0, 20.0],
                     radius: 28.0,
                     half_x: 90.0,
                     half_height: 28.0,
                     capsule: true,
+                    raw_fields: None,
                 },
             ],
             raw_keys: Vec::new(),
@@ -1023,5 +1181,44 @@ mod tests {
         );
         assert!(shapes.len() >= 4, "expected decomposed spheres, got {}", shapes.len());
         assert!(shapes.iter().all(|s| s.kind == BoxKind::Hit && !s.capsule));
+        assert_eq!(shapes[0].bone, "Root");
+        assert!(shapes.iter().any(|s| s.bone == "__COM__"));
+    }
+
+    #[test]
+    fn extracts_ue5_pfg_collider_2d_relative_offset_dimensions_scale_and_socket() {
+        let fp = |v: f64| -> UeValue {
+            let mut m = IndexMap::new();
+            m.insert("Data".into(), UeValue::Int((v * Q32_32) as i64));
+            UeValue::Struct(m)
+        };
+        let vec2 = |x: f64, y: f64| -> UeValue {
+            let mut m = IndexMap::new();
+            m.insert("X".into(), fp(x));
+            m.insert("Y".into(), fp(y));
+            UeValue::Struct(m)
+        };
+        let mut shape = IndexMap::new();
+        shape.insert("Type".into(), UeValue::Str("EPfgColliderType::Box".into()));
+        shape.insert("RelativeOffset".into(), vec2(65.0, 20.0));
+        shape.insert("Dimensions".into(), vec2(90.0, 50.0));
+        shape.insert("RelativeScale".into(), vec2(1.0, 1.0));
+        let mut entry = IndexMap::new();
+        entry.insert("SocketName".into(), UeValue::Str("fml_un_R_wristSocket".into()));
+        entry.insert("Shape".into(), UeValue::Struct(shape));
+        let mut set = IndexMap::new();
+        set.insert("ColliderShapes".into(), UeValue::Array(vec![UeValue::Struct(entry)]));
+
+        let mut out = Vec::new();
+        extract_colliders_from_value(&UeValue::Struct(set), &IndexMap::new(), &mut out);
+        assert_eq!(out.len(), 1);
+        let c = &out[0];
+        assert_eq!(c.bone.as_deref(), Some("fml_un_R_wristSocket"));
+        assert!((c.offset[0] - 65.0).abs() < 1e-3);
+        assert!((c.offset[2] - 20.0).abs() < 1e-3);
+        assert!((c.half_x - 90.0).abs() < 1e-3);
+        assert!((c.half_height - 50.0).abs() < 1e-3);
+        assert!((c.radius - 50.0).abs() < 1e-3);
+        assert!(c.raw_fields.as_deref().is_some_and(|s| s.contains("RelativeOffset")));
     }
 }
