@@ -14,6 +14,10 @@ pub struct BakeShapeDef {
     pub name: String,
     pub kind: BoxKind,
     pub bone: String,
+    /// Optional second bone/socket (`FPfgCollider2D::SocketEnd`); when `Some`, the shape anchor interpolates linearly
+    /// from `bone` (`lerp_t = 0.0`) to `bone2` (`lerp_t = 1.0`) every frame.
+    pub bone2: Option<String>,
+    pub lerp_t: f64,
     pub tags: Vec<String>,
     /// Offset in UE cm `(X=fwd, Y=depth, Z=up)`. When `bone_space` is `true`, rotated by the bone's world quaternion;
     /// when `false`, added directly in character component space (so `+X` is always forward and `+Z` is always up).
@@ -410,6 +414,8 @@ pub fn build_default_shapes(
             name: name.into(),
             kind: BoxKind::Hurt,
             bone: bone.into(),
+            bone2: None,
+            lerp_t: 0.0,
             tags: vec!["HurtBox".into()],
             loc,
             bone_space: false,
@@ -533,6 +539,8 @@ pub fn build_default_shapes(
             name: d.name.into(),
             kind: BoxKind::Hit,
             bone: d.bone.into(),
+            bone2: None,
+            lerp_t: 0.0,
             tags: vec![d.tag.into()],
             loc: d.loc,
             bone_space: d.bone_space,
@@ -556,6 +564,8 @@ pub fn build_default_shapes(
         name: "socket:VacuumFront".into(),
         kind: BoxKind::Socket,
         bone: com.clone(),
+        bone2: None,
+        lerp_t: 0.0,
         tags: Vec::new(),
         loc: [62.0, 0.0, 8.0],
         bone_space: false,
@@ -582,6 +592,8 @@ pub fn build_default_shapes(
                     name: sock_name,
                     kind: BoxKind::Socket,
                     bone: real_bone,
+                    bone2: None,
+                    lerp_t: 0.0,
                     tags: Vec::new(),
                     loc: [0.0; 3],
                     bone_space: true,
@@ -627,8 +639,15 @@ pub fn bake_relaunch_boxes(
         .iter()
         .map(|s| resolve_ue5_bone_or_socket(&body_sk.bones, &s.bone, com_idx, guitar_idx, root_idx))
         .collect();
+    let shape_bones2: Vec<Option<usize>> = shapes
+        .iter()
+        .map(|s| {
+            s.bone2.as_deref().map(|b2| resolve_ue5_bone_or_socket(&body_sk.bones, b2, com_idx, guitar_idx, root_idx))
+        })
+        .collect();
 
     let mut needed = shape_bones.clone();
+    needed.extend(shape_bones2.iter().flatten().copied());
     needed.push(root_idx);
     for b in [com_idx, pelvis_idx, spine_idx, head_idx, r_wrist_idx, l_wrist_idx, guitar_idx].into_iter().flatten() {
         needed.push(b);
@@ -651,32 +670,37 @@ pub fn bake_relaunch_boxes(
     let out_shapes: Vec<BoxShape> = shapes
         .iter()
         .enumerate()
-        .map(|(i, s)| BoxShape {
-            name: s.name.clone(),
-            kind: s.kind,
-            bone: Some(body_sk.bones[shape_bones[i]].clone()),
-            tags: s.tags.clone(),
-            order: Some(i as i32),
-            is_2d: false,
-            // mvs-sim `shape_channels` rejects `BoxKind::Hit` capsules unless `overlaps == ["Pawn"]` (which wouldn't
-            // hit hurtboxes), so elongated hit colliders are decomposed into overlapping hit spheres (`capsule: false`).
-            capsule: if s.kind == BoxKind::Hit { false } else { s.capsule },
-            abs_scale: s.abs_scale.then_some(true),
-            radius: s.radius,
-            half_height: s.half_height,
-            vbone: None,
-            on_capsule: None,
-            is_box: None,
-            extent: None,
-            abs_rot: None,
-            missing: None,
-            overlaps: None,
-            unscaled: None,
-            rot: None,
-            scale: None,
-            com: com_idx.is_some_and(|c| under(shape_bones[i], c)).then_some(true),
-            axes: None,
-            axes_const: None,
+        .map(|(i, s)| {
+            // For `abs_scale: true` shapes (`rs = 1.0`), scale the stored radius/half_height by `mesh_scale` so
+            // hurtboxes and hitboxes match the fighter's visual scale (e.g. 0.85x).
+            let r_scale = if s.abs_scale { mesh_scale } else { 1.0 };
+            BoxShape {
+                name: s.name.clone(),
+                kind: s.kind,
+                bone: Some(body_sk.bones[shape_bones[i]].clone()),
+                tags: s.tags.clone(),
+                order: Some(i as i32),
+                is_2d: false,
+                // mvs-sim `shape_channels` rejects `BoxKind::Hit` capsules unless `overlaps == ["Pawn"]` (which wouldn't
+                // hit hurtboxes), so elongated hit colliders are decomposed into overlapping hit spheres (`capsule: false`).
+                capsule: if s.kind == BoxKind::Hit { false } else { s.capsule },
+                abs_scale: s.abs_scale.then_some(true),
+                radius: s.radius * r_scale,
+                half_height: s.half_height * r_scale,
+                vbone: None,
+                on_capsule: None,
+                is_box: None,
+                extent: None,
+                abs_rot: None,
+                missing: None,
+                overlaps: None,
+                unscaled: None,
+                rot: None,
+                scale: None,
+                com: com_idx.is_some_and(|c| under(shape_bones[i], c)).then_some(true),
+                axes: None,
+                axes_const: None,
+            }
         })
         .collect();
 
@@ -888,7 +912,20 @@ pub fn bake_relaunch_boxes(
         }
         eval_fk(&lt, &lr, &ls, &mut wt, &mut wr, &mut ws);
         let mut row = vec![0f32; stride];
-        pack_frame(&wt, &wr, &ws, root_idx, com_idx, com_offset, shapes, &shape_bones, mesh_scale, mesh_z, &mut row);
+        pack_frame(
+            &wt,
+            &wr,
+            &ws,
+            root_idx,
+            com_idx,
+            com_offset,
+            shapes,
+            &shape_bones,
+            &shape_bones2,
+            mesh_scale,
+            mesh_z,
+            &mut row,
+        );
         data.extend_from_slice(&row);
     }
 
@@ -1032,6 +1069,7 @@ pub fn bake_relaunch_boxes(
                 com_offset,
                 shapes,
                 &shape_bones,
+                &shape_bones2,
                 mesh_scale,
                 mesh_z,
                 &mut row,
@@ -1178,6 +1216,7 @@ fn pack_frame(
     com_offset: usize,
     shapes: &[BakeShapeDef],
     shape_bones: &[usize],
+    shape_bones2: &[Option<usize>],
     m_scale: f64,
     m_z: f64,
     out: &mut [f32],
@@ -1194,9 +1233,20 @@ fn pack_frame(
         let q = [wr[b4], wr[b4 + 1], wr[b4 + 2], wr[b4 + 3]];
         let (sx, sy, sz) = if sh.abs_scale { (1.0, 1.0, 1.0) } else { (ws[b3], ws[b3 + 1], ws[b3 + 2]) };
         let v = if sh.bone_space { qrot(q, sh.loc[0] * sx, sh.loc[1] * sy, sh.loc[2] * sz) } else { sh.loc };
-        let cx = wt[b3] + v[0];
-        let cy = wt[b3 + 1] + v[1];
-        let cz = wt[b3 + 2] + v[2];
+        let (bx, by, bz) = if let Some(b2) = shape_bones2[i] {
+            let t = sh.lerp_t.clamp(0.0, 1.0);
+            let b2_3 = b2 * 3;
+            (
+                wt[b3] + (wt[b2_3] - wt[b3]) * t,
+                wt[b3 + 1] + (wt[b2_3 + 1] - wt[b3 + 1]) * t,
+                wt[b3 + 2] + (wt[b2_3 + 2] - wt[b3 + 2]) * t,
+            )
+        } else {
+            (wt[b3], wt[b3 + 1], wt[b3 + 2])
+        };
+        let cx = bx + v[0];
+        let cy = by + v[1];
+        let cz = bz + v[2];
         let cf = cx * m_scale;
         let cu = cz * m_scale + m_z;
         let cd = cy * m_scale;
@@ -1385,6 +1435,8 @@ mod tests {
             name: "Shape_UE5Hit_CapsuleGuard".into(),
             kind: BoxKind::Hit,
             bone: "Root".into(),
+            bone2: None,
+            lerp_t: 0.0,
             tags: vec!["UE5Hit_Test".into()],
             loc: [40.0, 0.0, 90.0],
             bone_space: false,
@@ -1400,6 +1452,44 @@ mod tests {
         assert!(baked.index.shapes.iter().any(|s| s.kind == BoxKind::Hit));
         assert!(baked.index.shapes.iter().any(|s| s.kind == BoxKind::Socket));
         assert!(baked.index.shapes.iter().filter(|s| s.kind == BoxKind::Hit).all(|s| !s.capsule));
+    }
+
+    #[test]
+    fn interpolates_two_bone_segment_and_scales_abs_radii_by_mesh_scale() {
+        let sk = UeReferenceSkeleton {
+            bones: vec!["Root".into(), "fml_un_R_wrist".into(), "bass3".into()],
+            parents: vec![-1, 0, 0],
+            pose: vec![
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, // Root at (0,0,0)
+                20.0, 0.0, 100.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, // R_wrist at (20,0,100)
+                120.0, 0.0, 140.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, // bass3 at (120,0,140)
+            ],
+        };
+        let mesh = UeSkeletalMesh {
+            path: "/Character_C031/C031_SkelMesh.C031_SkelMesh".into(),
+            ref_skeleton: sk,
+            ..Default::default()
+        };
+        let shapes = vec![BakeShapeDef {
+            name: "MidBlade".into(),
+            kind: BoxKind::Hit,
+            bone: "fml_un_R_wrist".into(),
+            bone2: Some("bass3".into()),
+            lerp_t: 0.5,
+            tags: vec!["UE5Hit_Blade".into()],
+            loc: [0.0; 3],
+            bone_space: false,
+            radius: 40.0,
+            half_height: 40.0,
+            capsule: false,
+            abs_scale: true,
+        }];
+        let baked = bake_relaunch_boxes(&mesh, &IndexMap::new(), &IndexMap::new(), &[], &shapes, 0.85, -90.0, None);
+        // Midpoint of (20,0,100) and (120,0,140) is (70,0,120). Scaled by 0.85 with mesh_z=-90:
+        // cf = 70 * 0.85 = 59.5, cu = 120 * 0.85 - 90 = 12.0, radius = 40 * 0.85 = 34.0.
+        assert!((baked.index.shapes[0].radius - 34.0).abs() < 1e-6);
+        assert!((f64::from(baked.data[2]) - 59.5).abs() < 1e-4);
+        assert!((f64::from(baked.data[3]) - 12.0).abs() < 1e-4);
     }
 
     #[test]

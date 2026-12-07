@@ -58,10 +58,12 @@ pub fn fixed_vec2(v: Option<&UeValue>) -> Option<(f64, f64)> {
 #[derive(Clone, Debug)]
 pub struct Ue5Collider {
     pub bone: Option<String>,
+    pub bone_end: Option<String>,
     pub offset: [f64; 3],
     pub radius: f64,
     pub half_x: f64,
     pub half_height: f64,
+    pub rotation_deg: f64,
     pub capsule: bool,
     pub raw_fields: Option<String>,
 }
@@ -94,13 +96,17 @@ pub struct Ue5HitboxNotify {
     pub raw_keys: Vec<String>,
 }
 
-/// Slot metadata passed to [`build_hitframe_notify`] for move-aware knockback & Jab combo linking.
+/// Slot metadata passed to [`build_hitframe_notify`] for move-aware knockback, multi-hit linking & hit VFX.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HitSlotHint<'a> {
     pub is_air: bool,
     pub is_special: bool,
     pub combo_step: u8,
     pub direction: &'a str,
+    /// True for non-final hits of multi-hit ground normals (e.g. Ground Neutral Hit 1, Ground Down Hit 1).
+    pub is_multi_hit_linker: bool,
+    pub on_hit_vfx_big: Option<&'a str>,
+    pub on_hit_vfx_normal: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +192,7 @@ fn norm_dir2(x: f64, y: f64) -> Option<(f64, f64)> {
 
 fn read_bone_or_socket(st: &IndexMap<String, UeValue>) -> Option<String> {
     const KEYS: &[&str] = &[
+        "SocketStart",
         "BoneName",
         "SocketName",
         "AttachSocketName",
@@ -207,10 +214,11 @@ fn read_bone_or_socket(st: &IndexMap<String, UeValue>) -> Option<String> {
     if let Some(s) = struct_get_ci(st, KEYS).and_then(UeValue::as_str).filter(|s| !s.is_empty() && *s != "None") {
         return Some(s.to_owned());
     }
-    // Catch any other UE5 socket/bone name property (e.g. `SocketOverride`, `TargetSocket`) without matching booleans.
+    // Catch any other UE5 start/attach socket name property without grabbing SocketEnd or booleans.
     for (k, v) in st {
         let kl = k.to_ascii_lowercase();
         if (kl.contains("socket") || kl.contains("bone"))
+            && !kl.contains("end")
             && !kl.starts_with('b')
             && let Some(s) = v.as_str().filter(|s| !s.is_empty() && *s != "None")
         {
@@ -218,6 +226,36 @@ fn read_bone_or_socket(st: &IndexMap<String, UeValue>) -> Option<String> {
         }
     }
     None
+}
+
+fn read_socket_end(st: &IndexMap<String, UeValue>) -> Option<String> {
+    const END_KEYS: &[&str] = &["SocketEnd", "EndSocket", "EndSocketName", "BoneEnd", "EndBone", "EndBoneName"];
+    struct_get_ci(st, END_KEYS).and_then(UeValue::as_str).filter(|s| !s.is_empty() && *s != "None").map(str::to_owned)
+}
+
+fn read_collider_rotation(st: &IndexMap<String, UeValue>) -> f64 {
+    let parse_rot = |v: Option<&UeValue>| -> Option<f64> {
+        let val = v?;
+        if let Some(deg) = fixed_point(Some(val)) {
+            return Some(deg);
+        }
+        if let Some(s) = val.as_struct() {
+            for k in ["Pitch", "Roll", "Yaw", "Z", "Angle"] {
+                if let Some(deg) = fixed_point(s.get(k))
+                    && deg.abs() > 1e-3
+                {
+                    return Some(deg);
+                }
+            }
+        }
+        None
+    };
+    if let Some(deg) = parse_rot(struct_get_ci(st, &["RelativeRotation", "Rotation", "Angle"]))
+        && deg.abs() > 1e-3
+    {
+        return deg;
+    }
+    parse_rot(struct_get_ci(st, &["WorldRotation"])).unwrap_or(0.0)
 }
 
 fn read_collider_offset(st: &IndexMap<String, UeValue>) -> Option<(f64, f64)> {
@@ -279,6 +317,7 @@ fn extract_colliders_rec(
         }
         UeValue::Struct(st) => {
             let local_bone = read_bone_or_socket(st);
+            let local_bone_end = read_socket_end(st);
             let eff_bone = local_bone.as_deref().or(parent_bone);
             let local_off = read_collider_offset(st);
             let eff_off = match local_off {
@@ -311,8 +350,9 @@ fn extract_colliders_rec(
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 let is_circle = shape_ty.contains("circle") || shape_ty.contains("sphere");
+                let rot_deg = read_collider_rotation(st);
 
-                // UE5 `FPfgCollider2D::Dimensions` / `Extents` / `HalfExtents` are ALREADY half-extents!
+                // UE5 `FPfgCollider2D::Dimensions` stores half-extents for Box/Capsule, and diameter in X for Circle!
                 let width_is_half =
                     ext_is_half || struct_get_ci(st, &["ExtentX", "HalfWidth", "HalfSize", "HalfExtents"]).is_some();
                 let height_is_half = ext_is_half
@@ -328,7 +368,16 @@ fn extract_colliders_rec(
                     (hh * scale_xy.1).clamp(22.0, 160.0)
                 });
                 let (hx, hy) = if is_circle {
-                    let cr = radius.or(raw_hx).or(raw_hy).unwrap_or(42.0).clamp(22.0, 90.0);
+                    // For `EPfgCollisionShapeType2D::Circle`, `Dimensions.X` is full diameter (e.g. 124 -> r=62).
+                    let cr = radius
+                        .map(|rad| (rad.abs() * scale_xy.0.max(scale_xy.1)).clamp(22.0, 90.0))
+                        .or_else(|| {
+                            width.filter(|w| w.abs() > 1e-3).map(|w| (w.abs() * 0.5 * scale_xy.0).clamp(22.0, 90.0))
+                        })
+                        .or_else(|| {
+                            height.filter(|h| h.abs() > 1e-3).map(|h| (h.abs() * 0.5 * scale_xy.1).clamp(22.0, 90.0))
+                        })
+                        .unwrap_or(42.0);
                     (Some(cr), Some(cr))
                 } else {
                     (raw_hx, raw_hy)
@@ -344,15 +393,17 @@ fn extract_colliders_rec(
                     .clamp(22.0, 90.0);
                 let half_x = hx.unwrap_or(r).clamp(r, 150.0);
                 let hh = hy.unwrap_or(r).clamp(r, 160.0);
-                let capsule = hh > r + 4.0 || half_x > r + 4.0;
+                let capsule = hh > r + 4.0 || half_x > r + 4.0 || local_bone_end.is_some();
                 let keys_str = st.keys().cloned().collect::<Vec<_>>().join(",");
                 let ty_tag = if shape_ty.is_empty() { String::new() } else { format!(" ty={shape_ty}") };
                 out.push(Ue5Collider {
                     bone: eff_bone.map(str::to_owned),
+                    bone_end: local_bone_end,
                     offset: [eff_off.0.clamp(-220.0, 220.0), 0.0, eff_off.1.clamp(-220.0, 220.0)],
                     radius: r,
                     half_x,
                     half_height: hh,
+                    rotation_deg: rot_deg,
                     capsule,
                     raw_fields: Some(format!("[{keys_str}]{ty_tag}")),
                 });
@@ -767,80 +818,137 @@ pub fn build_hitframe_notify(
         let bone_space = false;
         let bone = c.bone.clone().unwrap_or_else(|| if c.offset[2] > 65.0 { "Root".into() } else { "__COM__".into() });
         // mvs-sim `BoxSampler::build` rejects `BoxKind::Hit` shapes with `capsule: true` unless they only overlap
-        // `Pawn` (ignoring hurtboxes!). Decompose elongated capsules/boxes into 2-3 overlapping hit spheres sharing
-        // `tag`, so every UE5 shape hits hurtboxes cleanly without failing `BoxSampler::new`.
+        // `Pawn` (ignoring hurtboxes!). Decompose elongated or two-socket capsules into 2-3 overlapping hit spheres
+        // sharing `tag`, so every UE5 shape hits hurtboxes cleanly without failing `BoxSampler::new`.
         let r = c.radius.clamp(22.0, 90.0);
-        let horiz_span = (c.half_x - r).clamp(0.0, 90.0);
-        let vert_span = (c.half_height - r).clamp(0.0, 90.0);
-        let offsets: Vec<[f64; 3]> = if horiz_span > 6.0 && horiz_span >= vert_span {
-            if horiz_span > r * 1.15 {
-                vec![
-                    [c.offset[0] - horiz_span, c.offset[1], c.offset[2]],
-                    c.offset,
-                    [c.offset[0] + horiz_span, c.offset[1], c.offset[2]],
-                ]
-            } else {
-                vec![
-                    [c.offset[0] - horiz_span, c.offset[1], c.offset[2]],
-                    [c.offset[0] + horiz_span, c.offset[1], c.offset[2]],
-                ]
-            }
-        } else if vert_span > 6.0 {
-            if vert_span > r * 1.15 {
-                vec![
-                    [c.offset[0], c.offset[1], c.offset[2] - vert_span],
-                    c.offset,
-                    [c.offset[0], c.offset[1], c.offset[2] + vert_span],
-                ]
-            } else {
-                vec![
-                    [c.offset[0], c.offset[1], c.offset[2] - vert_span],
-                    [c.offset[0], c.offset[1], c.offset[2] + vert_span],
-                ]
+        let distinct_end = c.bone_end.as_deref().filter(|end| !end.eq_ignore_ascii_case(&bone));
+        if let Some(end_bone) = distinct_end {
+            for (si, lerp_t) in [0.0, 0.5, 1.0].into_iter().enumerate() {
+                let name = if si == 0 { format!("Shape_{tag}") } else { format!("Shape_{tag}_{si}") };
+                extra_shapes.push(BakeShapeDef {
+                    name,
+                    kind: BoxKind::Hit,
+                    bone: bone.clone(),
+                    bone2: Some(end_bone.to_owned()),
+                    lerp_t,
+                    tags: vec![tag.clone()],
+                    loc: c.offset,
+                    bone_space,
+                    radius: r,
+                    half_height: r,
+                    capsule: false,
+                    abs_scale: true,
+                });
             }
         } else {
-            vec![c.offset]
-        };
-        for (si, loc) in offsets.into_iter().enumerate() {
-            let name = if si == 0 { format!("Shape_{tag}") } else { format!("Shape_{tag}_{si}") };
-            extra_shapes.push(BakeShapeDef {
-                name,
-                kind: BoxKind::Hit,
-                bone: bone.clone(),
-                tags: vec![tag.clone()],
-                loc,
-                bone_space,
-                radius: r,
-                half_height: r,
-                capsule: false,
-                abs_scale: true,
-            });
+            let horiz_span = (c.half_x - r).clamp(0.0, 90.0);
+            let vert_span = (c.half_height - r).clamp(0.0, 90.0);
+            let offsets: Vec<[f64; 3]> = if horiz_span > 6.0 || vert_span > 6.0 {
+                let (base_sx, base_sz, major) =
+                    if horiz_span >= vert_span { (horiz_span, 0.0, horiz_span) } else { (0.0, vert_span, vert_span) };
+                let (sx, sz) = if c.rotation_deg.abs() > 1.0 {
+                    let rad = c.rotation_deg.to_radians();
+                    let (sin_r, cos_r) = rad.sin_cos();
+                    (base_sx * cos_r - base_sz * sin_r, base_sx * sin_r + base_sz * cos_r)
+                } else {
+                    (base_sx, base_sz)
+                };
+                if major > r * 1.15 {
+                    vec![
+                        [c.offset[0] - sx, c.offset[1], c.offset[2] - sz],
+                        c.offset,
+                        [c.offset[0] + sx, c.offset[1], c.offset[2] + sz],
+                    ]
+                } else {
+                    vec![
+                        [c.offset[0] - sx, c.offset[1], c.offset[2] - sz],
+                        [c.offset[0] + sx, c.offset[1], c.offset[2] + sz],
+                    ]
+                }
+            } else {
+                vec![c.offset]
+            };
+            for (si, loc) in offsets.into_iter().enumerate() {
+                let name = if si == 0 { format!("Shape_{tag}") } else { format!("Shape_{tag}_{si}") };
+                extra_shapes.push(BakeShapeDef {
+                    name,
+                    kind: BoxKind::Hit,
+                    bone: bone.clone(),
+                    bone2: None,
+                    lerp_t: 0.0,
+                    tags: vec![tag.clone()],
+                    loc,
+                    bone_space,
+                    radius: r,
+                    half_height: r,
+                    capsule: false,
+                    abs_scale: true,
+                });
+            }
         }
         tags.push(tag);
     }
     if tags.is_empty() {
         tags = choose_fallback_hitbox_tags(montage_key, uses_guitar);
     }
+    let push_unique = |list: &mut Vec<String>, t: &str| {
+        if !list.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            list.push(t.to_owned());
+        }
+    };
+    let ml = montage_key.to_ascii_lowercase();
+    if uses_guitar {
+        // Always include the Axe Bass shaft & blade spheres so guitar swings (Air Forward, Jab 2/3, Down Attack,
+        // Stance Swap) never whiff when a single-socket UE5 collider sits near the wrist!
+        push_unique(&mut tags, "GuitarHitBox");
+    }
+    if ml.contains("combo_01") || ml.contains("combo1") {
+        push_unique(&mut tags, "FrontSweepHitBox");
+        push_unique(&mut tags, "RightHandHitBox");
+    } else if ml.contains("combo_02")
+        || ml.contains("combo2")
+        || ml.contains("combo_03")
+        || ml.contains("combo3")
+        || ml.contains("attack_down")
+        || ml.contains("air_forward")
+    {
+        push_unique(&mut tags, "FrontSweepHitBox");
+    } else if ml.contains("attack_neutral")
+        || ml.contains("air_neutral_special")
+        || ml.contains("special_forward_intro")
+        || ml.contains("special_neutral")
+    {
+        push_unique(&mut tags, "WideSpinHitBox");
+        push_unique(&mut tags, "FrontSweepHitBox");
+    }
 
     let (def_bkb, def_kbs, def_dir, is_jab_linker) = default_move_kb(montage_key, slot);
     let mut base_kb = if hb.has_base_kb { hb.base_kb } else { def_bkb };
     let mut kb_scaling = if hb.has_kb_scale { hb.kb_scaling } else { def_kbs };
-    let kb_dir = if hb.has_kb_dir { hb.kb_dir } else { def_dir };
+    let mut kb_dir = if hb.has_kb_dir { hb.kb_dir } else { def_dir };
     let mut hitstun_mult = hb.hitstun_mult;
     let mut hp_frames = hb.hitpause_frames;
     let mut vacuum = hb.vacuum.clone();
 
-    // Ensure Jab 1 & Jab 2 stay true combo linkers (low push, reliable vacuum toward VacuumFront) instead of
-    // launching the opponent out of Jab 2 / Jab 3 reach.
+    // Ensure Jab 1 & Jab 2 stay true horizontal combo linkers (never popping the opponent overhead out of Jab 2 / 3).
     if is_jab_linker {
-        base_kb = base_kb.min(440.0);
-        kb_scaling = kb_scaling.min(1.5);
-        hitstun_mult = hitstun_mult.max(1.15);
-        hp_frames = hp_frames.clamp(3, 6);
-        if vacuum.is_none() {
-            vacuum =
-                Some(Ue5Vacuum { socket: "VacuumFront".into(), offset: (0.0, 0.0), duration: 0.14, strength: 0.72 });
+        base_kb = base_kb.min(260.0);
+        kb_scaling = kb_scaling.min(0.50);
+        kb_dir = (0.96, 0.20);
+        hitstun_mult = hitstun_mult.max(1.45);
+        hp_frames = hp_frames.clamp(3, 5);
+        vacuum = Some(Ue5Vacuum { socket: "VacuumFront".into(), offset: (0.0, 0.0), duration: 0.15, strength: 0.88 });
+    } else if slot.is_multi_hit_linker {
+        // Non-final hits of multi-hit ground normals (Ground Neutral Stake Spin Hit 1, Ground Down Chop Hit 1) pull
+        // cleanly into the follow-up hit instead of launching out of range!
+        base_kb = base_kb.min(280.0);
+        kb_scaling = kb_scaling.min(0.65);
+        if kb_dir.1 > 0.60 {
+            kb_dir = (0.86, 0.35);
         }
+        hitstun_mult = hitstun_mult.max(1.40);
+        hp_frames = hp_frames.clamp(3, 5);
+        vacuum = Some(Ue5Vacuum { socket: "VacuumFront".into(), offset: (0.0, 0.0), duration: 0.16, strength: 0.88 });
     }
 
     let mut p = DataProps::new();
@@ -858,6 +966,10 @@ pub fn build_hitframe_notify(
     p.insert("HitEachActorOnlyOnce".into(), DataValue::Bool(true));
     p.insert("ApplyHitPauseToDamageDealer".into(), DataValue::Bool(true));
     p.insert("PlayOnHitEffects".into(), DataValue::Bool(true));
+    let hit_vfx = if base_kb >= 1400.0 || slot.is_special { slot.on_hit_vfx_big } else { slot.on_hit_vfx_normal };
+    if let Some(vfx) = hit_vfx {
+        p.insert("OnHitEffectOverride".into(), DataValue::Str(vfx.to_owned()));
+    }
     p.insert("HitBoxTags".into(), DataValue::Arr(tags.into_iter().map(DataValue::Str).collect()));
     if let Some(ref decay) = hb.attack_decay_tag {
         p.insert("AttackDecayName".into(), DataValue::Str(decay.clone()));
@@ -1068,6 +1180,110 @@ pub fn build_spawner_notify(
     }
 }
 
+/// Builds a stick-aimable projectile pair (`AnimNotify_Spawner_C` with `AimOn: true` spanning `aim_start..aim_end`,
+/// plus `AnimNotify_ActivateSpawned_C` on `ProjectileAimer_C` at `fire_t`) so the player can aim throws up/down with
+/// the left stick!
+#[allow(clippy::too_many_arguments)]
+pub fn build_aimed_spawner_notifies(
+    actor_class: &str,
+    aim_start: f64,
+    fire_t: f64,
+    aim_end: f64,
+    offset_yz: (f64, f64),
+    initial_speed: f64,
+    max_speed: f64,
+    min_deg: f64,
+    max_deg: f64,
+    aim_speed: f64,
+) -> (Notify, Notify) {
+    let mut sp = build_spawner_notify(actor_class, aim_start, offset_yz, (1.0, 0.0), initial_speed, max_speed);
+    sp.dur = (aim_end - aim_start).max(0.10);
+    sp.p.insert("AimOn".into(), DataValue::Bool(true));
+
+    let mut start_dir = DataProps::new();
+    start_dir.insert("X".into(), DataValue::Num(0.0));
+    start_dir.insert("Y".into(), DataValue::Num(1.0));
+    start_dir.insert("Z".into(), DataValue::Num(0.0));
+    let mut aim_info = DataProps::new();
+    aim_info.insert("AimType".into(), DataValue::Num(0.0));
+    aim_info.insert("StartAimDirection".into(), DataValue::Obj(start_dir));
+    aim_info.insert("AimAngleMin".into(), DataValue::Num(min_deg));
+    aim_info.insert("AimAngleMax".into(), DataValue::Num(max_deg));
+    aim_info.insert("AimSpeed".into(), DataValue::Num(aim_speed));
+    aim_info.insert("OnlyUseInputeY".into(), DataValue::Bool(false));
+    aim_info.insert("UseRightStickToAim".into(), DataValue::Bool(false));
+    aim_info.insert("LockAimDirection".into(), DataValue::Bool(false));
+    sp.p.insert("AimInfo".into(), DataValue::Obj(aim_info));
+
+    let mut act_p = DataProps::new();
+    act_p.insert("SpawnedActorClass".into(), DataValue::Str("ProjectileAimer_C".into()));
+    act_p.insert("ActivateLastObject".into(), DataValue::Bool(true));
+    act_p.insert("ActivateAllObjects".into(), DataValue::Bool(false));
+    act_p.insert("ActivateFirstObject".into(), DataValue::Bool(false));
+    act_p.insert("ActivateOnEnd?".into(), DataValue::Bool(false));
+    let act = Notify {
+        cls: "AnimNotify_ActivateSpawned_C".into(),
+        inst: None,
+        t: fire_t,
+        dur: 0.05,
+        state: true,
+        tick: NotifyTick::Queued,
+        track: 5,
+        p: act_p,
+        seq: None,
+        slot: None,
+    };
+
+    (sp, act)
+}
+
+/// Builds a native `AnimNotify_PlayVFX_C` notify using a verified particle system name from the player's Open Beta
+/// base store `"particles"` pack. Use `socket = "None"` for unattached bursts (shockwaves, slams, slashes) and a body
+/// bone name (e.g. `"fml_un_COM"`) with `kill_on_end = true` for attached loops (charge glow, bat aura).
+pub fn build_play_vfx_notify(
+    vfx_name: &str,
+    socket: &str,
+    t: f64,
+    dur: f64,
+    loc: [f64; 3],
+    scale: f64,
+    kill_on_end: bool,
+) -> Notify {
+    let mut p = DataProps::new();
+    p.insert("ParticleTeam0".into(), DataValue::Str(vfx_name.to_owned()));
+    p.insert("ParticleTeam1".into(), DataValue::Str(vfx_name.to_owned()));
+    p.insert("TeamVFX?".into(), DataValue::Bool(false));
+    p.insert("UseTeamColorParam?".into(), DataValue::Bool(true));
+    p.insert("UseLocalOnlineColoring".into(), DataValue::Bool(true));
+    p.insert("SocketName".into(), DataValue::Str(socket.to_owned()));
+    p.insert("KillOnNotifyEnd".into(), DataValue::Bool(kill_on_end));
+
+    let mut loc_p = DataProps::new();
+    loc_p.insert("X".into(), DataValue::Num(loc[0]));
+    loc_p.insert("Y".into(), DataValue::Num(loc[1]));
+    loc_p.insert("Z".into(), DataValue::Num(loc[2]));
+    p.insert("Location".into(), DataValue::Obj(loc_p));
+
+    let mut scale_p = DataProps::new();
+    scale_p.insert("X".into(), DataValue::Num(scale));
+    scale_p.insert("Y".into(), DataValue::Num(scale));
+    scale_p.insert("Z".into(), DataValue::Num(scale));
+    p.insert("VFX Scale".into(), DataValue::Obj(scale_p));
+
+    Notify {
+        cls: "AnimNotify_PlayVFX_C".into(),
+        inst: None,
+        t,
+        dur: dur.max(0.05),
+        state: true,
+        tick: NotifyTick::Queued,
+        track: 8,
+        p,
+        seq: None,
+        slot: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,16 +1307,19 @@ mod tests {
     }
 
     #[test]
-    fn jab_combo_uses_light_vacuum_kb_and_down_air_spikes() {
+    fn jab_combo_and_multi_hit_linkers_use_horizontal_vacuum_kb_and_down_air_spikes() {
         let jab = build_default_hitframe_notify(
             "C031_Attack_Combo_01_Montage",
             0.1,
             0.08,
             false,
-            HitSlotHint { is_air: false, is_special: false, combo_step: 1, direction: "Forward" },
+            HitSlotHint { is_air: false, is_special: false, combo_step: 1, direction: "Forward", ..Default::default() },
         );
-        assert!(jab.p.get("BaseKnockBack").and_then(DataValue::as_f64).unwrap() <= 440.0);
+        assert!(jab.p.get("BaseKnockBack").and_then(DataValue::as_f64).unwrap() <= 260.0);
         assert_eq!(jab.p.get("VacuumKnockback").and_then(DataValue::as_bool), Some(true));
+        let jab_dir = jab.p.get("KnockBackDirection").and_then(DataValue::as_obj).unwrap();
+        assert!(jab_dir.get("X").and_then(DataValue::as_f64).unwrap() > 0.9);
+        assert!(jab_dir.get("Y").and_then(DataValue::as_f64).unwrap() < 0.3);
         let voff = jab
             .p
             .get("VacuumInfo")
@@ -1110,13 +1329,53 @@ mod tests {
             .unwrap();
         assert!(voff.contains_key("X") && voff.contains_key("Y") && !voff.contains_key("Z"));
 
-        // Non-jab Ground Down/Neutral/Up normals with combo_step == 1 MUST NOT be capped to 440!
+        // Multi-hit ground normal linker (e.g. Ground Down Hit 1) caps KB & flattens upward pop!
+        let dtilt1_hb = Ue5HitboxNotify {
+            t: 0.12,
+            dur: 0.08,
+            damage: 4.0,
+            base_kb: 1200.0,
+            kb_scaling: 12.0,
+            kb_dir: (0.24, 0.97),
+            has_base_kb: true,
+            has_kb_scale: true,
+            has_kb_dir: true,
+            hitpause_frames: 6,
+            hitstun_mult: 1.0,
+            kbi_mult: 1.0,
+            attack_decay_tag: None,
+            vacuum: None,
+            colliders: Vec::new(),
+            raw_keys: Vec::new(),
+        };
+        let mut shapes = Vec::new();
+        let dtilt1 = build_hitframe_notify(
+            "C031_Attack_Down_Montage",
+            0,
+            &dtilt1_hb,
+            true,
+            HitSlotHint {
+                is_air: false,
+                is_special: false,
+                combo_step: 1,
+                direction: "Down",
+                is_multi_hit_linker: true,
+                on_hit_vfx_big: Some("PS_HitImpact_Big"),
+                on_hit_vfx_normal: Some("PS_HitImpact_Directional"),
+            },
+            &mut shapes,
+        );
+        assert!(dtilt1.p.get("BaseKnockBack").and_then(DataValue::as_f64).unwrap() <= 280.0);
+        assert_eq!(dtilt1.p.get("VacuumKnockback").and_then(DataValue::as_bool), Some(true));
+        assert_eq!(dtilt1.p.get("OnHitEffectOverride").and_then(DataValue::as_str), Some("PS_HitImpact_Directional"));
+
+        // Non-jab Ground Up normal MUST NOT be capped!
         let gnd_up = build_default_hitframe_notify(
             "C031_Attack_Up_Montage",
             0.2,
             0.08,
             true,
-            HitSlotHint { is_air: false, is_special: false, combo_step: 1, direction: "Up" },
+            HitSlotHint { is_air: false, is_special: false, combo_step: 1, direction: "Up", ..Default::default() },
         );
         assert!(gnd_up.p.get("BaseKnockBack").and_then(DataValue::as_f64).unwrap() >= 1000.0);
 
@@ -1125,14 +1384,14 @@ mod tests {
             0.15,
             0.08,
             true,
-            HitSlotHint { is_air: true, is_special: false, combo_step: 1, direction: "Down" },
+            HitSlotHint { is_air: true, is_special: false, combo_step: 1, direction: "Down", ..Default::default() },
         );
         let dir = dair.p.get("KnockBackDirection").and_then(DataValue::as_obj).unwrap();
         assert!(dir.get("Y").and_then(DataValue::as_f64).unwrap() < -0.9);
     }
 
     #[test]
-    fn elongated_ue5_hit_colliders_decompose_into_hit_spheres_never_capsules() {
+    fn elongated_and_two_socket_ue5_colliders_decompose_into_hit_spheres() {
         let hb = Ue5HitboxNotify {
             t: 0.1,
             dur: 0.08,
@@ -1150,20 +1409,24 @@ mod tests {
             vacuum: None,
             colliders: vec![
                 Ue5Collider {
-                    bone: None,
-                    offset: [40.0, 0.0, 90.0],
-                    radius: 30.0,
-                    half_x: 30.0,
-                    half_height: 85.0,
+                    bone: Some("fml_un_R_hand_middle".into()),
+                    bone_end: Some("bass3".into()),
+                    offset: [0.0, 0.0, 0.0],
+                    radius: 40.0,
+                    half_x: 90.0,
+                    half_height: 40.0,
+                    rotation_deg: 0.0,
                     capsule: true,
                     raw_fields: None,
                 },
                 Ue5Collider {
                     bone: None,
+                    bone_end: None,
                     offset: [55.0, 0.0, 20.0],
                     radius: 28.0,
                     half_x: 90.0,
                     half_height: 28.0,
+                    rotation_deg: 90.0,
                     capsule: true,
                     raw_fields: None,
                 },
@@ -1171,22 +1434,31 @@ mod tests {
             raw_keys: Vec::new(),
         };
         let mut shapes = Vec::new();
-        let _ = build_hitframe_notify(
-            "C031_Attack_Down_Montage",
+        let n = build_hitframe_notify(
+            "C031_Attack_Air_ForwardV2_Montage1",
             0,
             &hb,
             true,
-            HitSlotHint { is_air: false, is_special: false, combo_step: 1, direction: "Down" },
+            HitSlotHint { is_air: true, is_special: false, combo_step: 1, direction: "Forward", ..Default::default() },
             &mut shapes,
         );
-        assert!(shapes.len() >= 4, "expected decomposed spheres, got {}", shapes.len());
+        // 3 interpolated spheres for SocketStart..SocketEnd + 3 rotated spheres for the second collider.
+        assert_eq!(shapes.len(), 6);
         assert!(shapes.iter().all(|s| s.kind == BoxKind::Hit && !s.capsule));
-        assert_eq!(shapes[0].bone, "Root");
-        assert!(shapes.iter().any(|s| s.bone == "__COM__"));
+        assert_eq!(shapes[0].bone2.as_deref(), Some("bass3"));
+        assert!((shapes[1].lerp_t - 0.5).abs() < 1e-6);
+        assert!((shapes[2].lerp_t - 1.0).abs() < 1e-6);
+        // Second collider was horizontal rotated 90 deg -> offsets vary along Z instead of X!
+        assert!((shapes[3].loc[0] - 55.0).abs() < 1e-3);
+        assert!((shapes[3].loc[2] - (20.0 - 62.0)).abs() < 1e-3);
+        // GuitarHitBox and FrontSweepHitBox are appended on guitar air forward!
+        let tags = n.p.get("HitBoxTags").and_then(DataValue::as_arr).unwrap();
+        assert!(tags.iter().any(|v| v.as_str() == Some("GuitarHitBox")));
+        assert!(tags.iter().any(|v| v.as_str() == Some("FrontSweepHitBox")));
     }
 
     #[test]
-    fn extracts_ue5_pfg_collider_2d_relative_offset_dimensions_scale_and_socket() {
+    fn extracts_ue5_pfg_collider_2d_socket_start_end_rotation_and_circle_diameter() {
         let fp = |v: f64| -> UeValue {
             let mut m = IndexMap::new();
             m.insert("Data".into(), UeValue::Int((v * Q32_32) as i64));
@@ -1198,27 +1470,56 @@ mod tests {
             m.insert("Y".into(), fp(y));
             UeValue::Struct(m)
         };
-        let mut shape = IndexMap::new();
-        shape.insert("Type".into(), UeValue::Str("EPfgColliderType::Box".into()));
-        shape.insert("RelativeOffset".into(), vec2(65.0, 20.0));
-        shape.insert("Dimensions".into(), vec2(90.0, 50.0));
-        shape.insert("RelativeScale".into(), vec2(1.0, 1.0));
-        let mut entry = IndexMap::new();
-        entry.insert("SocketName".into(), UeValue::Str("fml_un_R_wristSocket".into()));
-        entry.insert("Shape".into(), UeValue::Struct(shape));
+        let mut cap = IndexMap::new();
+        cap.insert("Type".into(), UeValue::Str("EPfgCollisionShapeType2D::Capsule".into()));
+        cap.insert("RelativeOffset".into(), vec2(35.0, -15.0));
+        cap.insert("Dimensions".into(), vec2(90.0, 50.0));
+        cap.insert("RelativeScale".into(), vec2(1.0, 1.0));
+        cap.insert("RelativeRotation".into(), fp(30.0));
+        cap.insert("SocketStart".into(), UeValue::Str("fml_un_R_hand_middle".into()));
+        cap.insert("SocketEnd".into(), UeValue::Str("bass3".into()));
+
+        let mut circ = IndexMap::new();
+        circ.insert("Type".into(), UeValue::Str("EPfgCollisionShapeType2D::Circle".into()));
+        circ.insert("Dimensions".into(), vec2(124.0, 124.0));
+        circ.insert("SocketStart".into(), UeValue::Str("fml_un_COM".into()));
+
         let mut set = IndexMap::new();
-        set.insert("ColliderShapes".into(), UeValue::Array(vec![UeValue::Struct(entry)]));
+        set.insert("ColliderShapes".into(), UeValue::Array(vec![UeValue::Struct(cap), UeValue::Struct(circ)]));
 
         let mut out = Vec::new();
         extract_colliders_from_value(&UeValue::Struct(set), &IndexMap::new(), &mut out);
-        assert_eq!(out.len(), 1);
-        let c = &out[0];
-        assert_eq!(c.bone.as_deref(), Some("fml_un_R_wristSocket"));
-        assert!((c.offset[0] - 65.0).abs() < 1e-3);
-        assert!((c.offset[2] - 20.0).abs() < 1e-3);
-        assert!((c.half_x - 90.0).abs() < 1e-3);
-        assert!((c.half_height - 50.0).abs() < 1e-3);
-        assert!((c.radius - 50.0).abs() < 1e-3);
-        assert!(c.raw_fields.as_deref().is_some_and(|s| s.contains("RelativeOffset")));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].bone.as_deref(), Some("fml_un_R_hand_middle"));
+        assert_eq!(out[0].bone_end.as_deref(), Some("bass3"));
+        assert!((out[0].rotation_deg - 30.0).abs() < 1e-3);
+        // Circle diameter 124 -> radius 62!
+        assert!((out[1].radius - 62.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn builds_aimed_spawner_and_play_vfx_notifies() {
+        let (sp, act) = build_aimed_spawner_notifies(
+            "CustomProjectileA_C",
+            0.0,
+            0.30,
+            0.40,
+            (65.0, 90.0),
+            1950.0,
+            2150.0,
+            -50.0,
+            50.0,
+            540.0,
+        );
+        assert_eq!(sp.cls, "AnimNotify_Spawner_C");
+        assert_eq!(sp.p.get("AimOn").and_then(DataValue::as_bool), Some(true));
+        let info = sp.p.get("AimInfo").and_then(DataValue::as_obj).unwrap();
+        assert_eq!(info.get("AimAngleMax").and_then(DataValue::as_f64), Some(50.0));
+        assert_eq!(act.cls, "AnimNotify_ActivateSpawned_C");
+        assert_eq!(act.p.get("SpawnedActorClass").and_then(DataValue::as_str), Some("ProjectileAimer_C"));
+
+        let vfx = build_play_vfx_notify("PS_JakeGroundImpact", "None", 0.5, 0.2, [0.0, 0.0, 15.0], 1.4, false);
+        assert_eq!(vfx.cls, "AnimNotify_PlayVFX_C");
+        assert_eq!(vfx.p.get("ParticleTeam0").and_then(DataValue::as_str), Some("PS_JakeGroundImpact"));
     }
 }

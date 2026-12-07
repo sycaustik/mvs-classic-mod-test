@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::{IndexMap, IndexSet};
 use mvs_data::fighter::{
-    ActorDef, Component, LookMeshes, Notify, NotifyTick, Section, Segment, SkinLook, SkinLookAudio, Slot, SubMesh,
+    ActorDef, AttackEntry, Component, LookMeshes, Notify, NotifyTick, Section, Segment, SkinLook, SkinLookAudio, Slot,
+    SubMesh,
 };
 use mvs_data::value::{Props as DataProps, Value as DataValue};
 use mvs_data::{CharData, CustomCharMeta, F32s};
@@ -31,7 +32,8 @@ use mvs_store::writer::PackWriter;
 use mvs_store::{KindRecord, Pack};
 
 use crate::game::{
-    FIGHTER_BIND_VERSION, MENUSCENE_BIND_VERSION, exported, fighter_entry_path, menuscene_dir, ui_entry_path,
+    FIGHTER_BIND_VERSION, MENUSCENE_BIND_VERSION, exported, fighter_entry_path, menuscene_dir, particles_system,
+    system_name, ui_entry_path,
 };
 use crate::jsonbin::json_bin;
 use crate::kinds::fighter::draws::SkinMesh;
@@ -46,8 +48,9 @@ use crate::relaunch::encode_skeleton::encode_ue_skeleton;
 use crate::relaunch::encode_texture::encode_ue_texture;
 use crate::relaunch::reparent_material::{TextureInfo, reparent_ue_material};
 use crate::relaunch::ue5_combat::{
-    DecodedCombatNotifies, HitSlotHint, Ue5Collider, build_default_hitframe_notify, build_hitframe_notify,
-    build_move_notify, build_spawner_notify, decode_montage_combat_notifies, extract_colliders_from_value,
+    DecodedCombatNotifies, HitSlotHint, Ue5Collider, Ue5Vacuum, build_aimed_spawner_notifies,
+    build_default_hitframe_notify, build_hitframe_notify, build_move_notify, build_play_vfx_notify,
+    build_spawner_notify, decode_montage_combat_notifies, extract_colliders_from_value,
 };
 use crate::run::run_id;
 use crate::run::store_lock::StoreLock;
@@ -208,8 +211,22 @@ struct DecodedMontage {
     combat: DecodedCombatNotifies,
 }
 
+#[derive(Clone, Debug, Default)]
+struct BaseVfxPalette {
+    tornado: Option<String>,
+    trail: Option<String>,
+    charge: Option<String>,
+    bat_smoke: Option<String>,
+    shockwave: Option<String>,
+    impact: Option<String>,
+    slash: Option<String>,
+    hit_big: Option<String>,
+    hit_normal: Option<String>,
+}
+
 #[derive(Default)]
 struct PatchSummary {
+    mesh_scale: f64,
     move_bindings: Vec<String>,
     guitar_bone: Option<String>,
     idle_guitar_pos: [f64; 3],
@@ -571,6 +588,7 @@ pub fn install_relaunch_character(
     let donor_bytes = base_gd
         .bytes(&mvs_data::path::char(donor_char))
         .map_err(|e| format!("read donor gamedata Char/{donor_char}: {e}"))?;
+    let vfx_palette = discover_base_vfx_palette(store_dir, &base_manifest);
     let mut char_data: CharData =
         mvs_data::decode(&donor_bytes).map_err(|e| format!("decode donor CharData {donor_char}: {e}"))?;
     let summary = patch_char_data(
@@ -584,6 +602,7 @@ pub fn install_relaunch_character(
         &animations,
         &anim_metas,
         &decoded_montages,
+        &vfx_palette,
     );
 
     // 2. Build /Fighter/<key>.<key> draws JSON (including actor entries for Bat, Wings, Stake, Amp/Note).
@@ -697,7 +716,17 @@ pub fn install_relaunch_character(
     }
     let _ = writeln!(
         log,
-        "\n--- SUBMESHES, WEAPONS, FORMS & BOXES ---\n  registered subs: {:?}\n  hidden at idle:  {:?}\n  guitar bone:     {:?} (idle_pos={:.1?}, idle_scale={:.3}, idle_hand_dist={:.1}, active_clips={})\n  guitar clips:    {:?}\n  demon/bat form:  bat={:?} wings={:?} bat_anims({}): {:?}\n  demon detected:  idle_h={:.1} idle_arm={:.1} demon_clips({}): {:?}\n  prop curves:     wings={} stake1={} stake2={} speaker={}\n  anim curves:     {:?}\n  projectiles:     stake={:?} amp={:?}\n  baked BoxIndex:  shapes={} anims={} collider_sets={} hb_keys={:?}\n  sample colliders: {:?}",
+        "\n--- SUBMESHES, WEAPONS, FORMS & BOXES ---\n  mesh_scale:      {:.3}\n  vfx_palette:     tornado={:?} trail={:?} charge={:?} bat_smoke={:?} shockwave={:?} impact={:?} slash={:?} hit_big={:?} hit_norm={:?}\n  registered subs: {:?}\n  hidden at idle:  {:?}\n  guitar bone:     {:?} (idle_pos={:.1?}, idle_scale={:.3}, idle_hand_dist={:.1}, active_clips={})\n  guitar clips:    {:?}\n  demon/bat form:  bat={:?} wings={:?} bat_anims({}): {:?}\n  demon detected:  idle_h={:.1} idle_arm={:.1} demon_clips({}): {:?}\n  prop curves:     wings={} stake1={} stake2={} speaker={}\n  anim curves:     {:?}\n  projectiles:     stake={:?} amp={:?}\n  baked BoxIndex:  shapes={} anims={} collider_sets={} hb_keys={:?}\n  sample colliders: {:?}",
+        summary.mesh_scale,
+        vfx_palette.tornado,
+        vfx_palette.trail,
+        vfx_palette.charge,
+        vfx_palette.bat_smoke,
+        vfx_palette.shockwave,
+        vfx_palette.impact,
+        vfx_palette.slash,
+        vfx_palette.hit_big,
+        vfx_palette.hit_normal,
         char_data.fighter.skin.sub_meshes.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
         char_data.def.sub_hidden,
         summary.guitar_bone,
@@ -778,6 +807,103 @@ pub fn install_relaunch_character(
 fn open_base_pack(store_dir: &Path, base_manifest: &mvs_store::Manifest, kind: &str) -> Result<Pack, String> {
     let rec = base_manifest.kinds.get(kind).ok_or_else(|| format!("base store has no {kind} kind"))?;
     Pack::open(kind, store_dir.join(&rec.file)).map_err(|e| format!("open base {kind} pack: {e}"))
+}
+
+/// Scans the player's Open Beta base `"particles"` pack to resolve verified particle system names for moves,
+/// impacts, trails, and projectiles (zero assets committed; only references existing Open Beta particles).
+fn discover_base_vfx_palette(store_dir: &Path, base_manifest: &mvs_store::Manifest) -> BaseVfxPalette {
+    let Ok(pack) = open_base_pack(store_dir, base_manifest, "particles") else {
+        return BaseVfxPalette::default();
+    };
+    let names: Vec<String> = pack.paths().filter_map(particles_system).map(|p| system_name(p).to_owned()).collect();
+    if names.is_empty() {
+        return BaseVfxPalette::default();
+    }
+    let pick = |exact: &[&str], contains: &[&str]| -> Option<String> {
+        for &e in exact {
+            if let Some(found) = names.iter().find(|n| n.eq_ignore_ascii_case(e)) {
+                return Some(found.clone());
+            }
+        }
+        for &c in contains {
+            if let Some(found) = names.iter().find(|n| {
+                let l = n.to_ascii_lowercase();
+                l.contains(c) && !l.contains("decal") && !l.contains("warning") && !l.contains("_ui")
+            }) {
+                return Some(found.clone());
+            }
+        }
+        None
+    };
+
+    BaseVfxPalette {
+        tornado: pick(
+            &[
+                "PS_C015_Tornado",
+                "PS_C015_TornadoLoop",
+                "PS_C015_Combo2_TornadoTrail_Arrows",
+                "PS_BatmanSmoke",
+                "PS_BugsBunnyRocket_DarkSmoke",
+                "PS_C015_FightCloud",
+            ],
+            &["tornado", "twister", "whirlwind", "batmansmoke", "darksmoke"],
+        ),
+        trail: pick(
+            &[
+                "PS_Finn_DashTrail",
+                "PS_BatmanGrappleGunProjectile",
+                "PS_CharacterSmokeTrail",
+                "PS_RunTrail",
+                "PS_AryaDashAllyTrail02",
+            ],
+            &["dashtrail", "smoketrail", "runtrail"],
+        ),
+        charge: pick(
+            &[
+                "PS_AttackChargeUP_Short_nonLoop",
+                "PS_AttackChargeUP",
+                "PS_Garnet_GaunletActivate",
+                "PS_C017_Burst_Warning_01",
+            ],
+            &["attackcharge", "chargeup"],
+        ),
+        bat_smoke: pick(
+            &[
+                "PS_BatmanSmokeBombImpact",
+                "PS_BatmanSmoke",
+                "PS_BugsBunnyRocket_DarkSmoke",
+                "PS_TomJerryPoof_Ghost",
+                "PS_TomJerryPoof00",
+            ],
+            &["batmansmoke", "poof_ghost", "darksmoke", "poof"],
+        ),
+        shockwave: pick(
+            &[
+                "PS_Garnet_SPN_Singing_Activate",
+                "PS_TomJerryNAUAIR_Shockwave",
+                "PS_C017_Burst",
+                "PS_ShaggyClap",
+                "PS_C023_SingNote",
+            ],
+            &["shockwave", "singing", "burst", "clap"],
+        ),
+        impact: pick(
+            &[
+                "PS_JakeGroundImpact",
+                "PS_ShaggyRageImpact",
+                "PS_SupermanSPU_Impact",
+                "PS_BugsBunnyDirtBurst",
+                "PS_BatmanBombExplosion",
+            ],
+            &["groundimpact", "rageimpact", "dirtburst"],
+        ),
+        slash: pick(&["PS_ShaggyClap", "PS_Finn_DashTrail", "PS_HitImpact_Directional"], &["slash", "swipe", "swing"]),
+        hit_big: pick(
+            &["PS_HitImpact_Big", "PS_ShaggyRageImpact", "PS_BatmanBombExplosion", "PS_HitImpact_Directional"],
+            &["hitimpact_big", "rageimpact"],
+        ),
+        hit_normal: pick(&["PS_HitImpact_Directional", "PS_HitImpact01", "PS_HitImpact_TEMPLATE"], &["hitimpact"]),
+    }
 }
 
 fn write_kind_pack(
@@ -1145,18 +1271,36 @@ fn pick_bat_anim<'a>(bat_anims: &'a [String], montage_name: &str) -> Option<&'a 
         .map(String::as_str)
 }
 
-/// Computes the LOD0 vertex `(centroid, extents)` of `mesh` in UE cm so projectile meshes can be auto-centered,
-/// auto-scaled to a clean readable size, and oriented horizontally along flight velocity (`+X`).
-fn mesh_lod0_bounds(mesh: &UeSkeletalMesh) -> Option<([f64; 3], [f64; 3])> {
+/// Computes UE row-vector rotation matrix `rotator_rows([pitch_deg, yaw_deg, 0.0], None)`.
+fn ue_pitch_yaw_rows(pitch_deg: f64, yaw_deg: f64) -> [f64; 9] {
+    let (sp, cp) = pitch_deg.to_radians().sin_cos();
+    let (sy, cy) = yaw_deg.to_radians().sin_cos();
+    [cp * cy, cp * sy, sp, -sy, cy, 0.0, -sp * cy, -sp * sy, cp]
+}
+
+struct AlignedMeshXform {
+    scale: f64,
+    rot: (f64, f64, f64),
+    loc: [f64; 3],
+}
+
+/// Computes LOD0 PCA principal-axis alignment for a projectile mesh so that ANY 3D bind-pose orientation (vertical,
+/// diagonal, horizontal) is auto-centered at `(0, 0, 0)`, scaled to `target_size` cm, and has its pointy tip pointed
+/// strictly along flight velocity (`+X`)!
+fn mesh_principal_axis_rot(
+    mesh: &UeSkeletalMesh,
+    target_size: f64,
+    orient_along_flight: bool,
+) -> Option<AlignedMeshXform> {
     let lod = mesh.lods.first()?;
     let nv = lod.position.vertices.min(lod.position.data.len() / 12);
     if nv == 0 {
         return None;
     }
+    let mut pts: Vec<[f64; 3]> = Vec::with_capacity(nv);
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
     let mut sum = [0.0f64; 3];
-    let mut cnt = 0usize;
     for v in 0..nv {
         let base = v * 12;
         let px = f64::from(f32::from_le_bytes(lod.position.data[base..base + 4].try_into().unwrap()));
@@ -1165,28 +1309,134 @@ fn mesh_lod0_bounds(mesh: &UeSkeletalMesh) -> Option<([f64; 3], [f64; 3])> {
         if !(px.is_finite() && py.is_finite() && pz.is_finite()) {
             continue;
         }
+        pts.push([px, py, pz]);
         for (k, val) in [px, py, pz].into_iter().enumerate() {
             min[k] = min[k].min(val);
             max[k] = max[k].max(val);
             sum[k] += val;
         }
-        cnt += 1;
     }
-    if cnt == 0 {
+    if pts.is_empty() {
         return None;
     }
-    let centroid = [sum[0] / cnt as f64, sum[1] / cnt as f64, sum[2] / cnt as f64];
-    let extents = [(max[0] - min[0]).max(0.0), (max[1] - min[1]).max(0.0), (max[2] - min[2]).max(0.0)];
-    Some((centroid, extents))
+    let inv_n = 1.0 / pts.len() as f64;
+    let c = [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n];
+    let ext = [(max[0] - min[0]).max(0.0), (max[1] - min[1]).max(0.0), (max[2] - min[2]).max(0.0)];
+
+    if !orient_along_flight {
+        let max_dim = ext[0].max(ext[1]).max(ext[2]);
+        let s = if max_dim > 1.0 { (target_size / max_dim).clamp(0.12, 3.5) } else { 1.0 };
+        return Some(AlignedMeshXform { scale: s, rot: (0.0, 0.0, 0.0), loc: [-s * c[0], -s * c[1], -s * c[2]] });
+    }
+
+    // 3x3 covariance matrix of centered vertices -> dominant eigenvector via power iteration from 3 orthogonal seeds.
+    let mut cov = [[0.0f64; 3]; 3];
+    for p in &pts {
+        let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+        for r in 0..3 {
+            for col in 0..3 {
+                cov[r][col] += d[r] * d[col];
+            }
+        }
+    }
+    let mul_cov = |v: [f64; 3]| -> [f64; 3] {
+        [
+            cov[0][0] * v[0] + cov[0][1] * v[1] + cov[0][2] * v[2],
+            cov[1][0] * v[0] + cov[1][1] * v[1] + cov[1][2] * v[2],
+            cov[2][0] * v[0] + cov[2][1] * v[1] + cov[2][2] * v[2],
+        ]
+    };
+    let mut best_u = [1.0, 0.0, 0.0];
+    let mut best_val = -1.0f64;
+    for seed in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.577, 0.577, 0.577]] {
+        let mut v = seed;
+        for _ in 0..32 {
+            let w = mul_cov(v);
+            let norm = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
+            if norm <= 1e-12 {
+                break;
+            }
+            v = [w[0] / norm, w[1] / norm, w[2] / norm];
+        }
+        let w = mul_cov(v);
+        let rq = v[0] * w[0] + v[1] * w[1] + v[2] * w[2];
+        if rq > best_val {
+            best_val = rq;
+            best_u = v;
+        }
+    }
+    // Canonical deterministic sign before tip test: make largest-magnitude component positive.
+    let dom = if best_u[2].abs() >= best_u[0].abs().max(best_u[1].abs()) {
+        2
+    } else if best_u[1].abs() >= best_u[0].abs() {
+        1
+    } else {
+        0
+    };
+    if best_u[dom] < 0.0 {
+        best_u = [-best_u[0], -best_u[1], -best_u[2]];
+    }
+
+    // Measure span along `best_u` and detect the pointier end (smaller perpendicular radius in outer 20% slice).
+    let mut min_p = f64::INFINITY;
+    let mut max_p = f64::NEG_INFINITY;
+    for p in &pts {
+        let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+        let pr = d[0] * best_u[0] + d[1] * best_u[1] + d[2] * best_u[2];
+        min_p = min_p.min(pr);
+        max_p = max_p.max(pr);
+    }
+    let span = (max_p - min_p).max(ext[0].max(ext[1]).max(ext[2]));
+    let s = if span > 1.0 { (target_size / span).clamp(0.12, 3.5) } else { 1.0 };
+    if span > 1e-3 {
+        let lo_cut = min_p + 0.22 * span;
+        let hi_cut = max_p - 0.22 * span;
+        let (mut lo_sum, mut lo_cnt) = (0.0f64, 0usize);
+        let (mut hi_sum, mut hi_cnt) = (0.0f64, 0usize);
+        for p in &pts {
+            let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+            let pr = d[0] * best_u[0] + d[1] * best_u[1] + d[2] * best_u[2];
+            let perp2 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] - pr * pr).max(0.0);
+            if pr <= lo_cut {
+                lo_sum += perp2;
+                lo_cnt += 1;
+            }
+            if pr >= hi_cut {
+                hi_sum += perp2;
+                hi_cnt += 1;
+            }
+        }
+        if lo_cnt > 0 && hi_cnt > 0 {
+            let lo_avg = lo_sum / lo_cnt as f64;
+            let hi_avg = hi_sum / hi_cnt as f64;
+            if lo_avg < hi_avg * 0.90 {
+                best_u = [-best_u[0], -best_u[1], -best_u[2]];
+            }
+        }
+    }
+
+    // Solve `u * rotator_rows([pitch, yaw, 0]) == (1, 0, 0)` (column 0 of rotator_rows is `(cp*cy, -sy, -sp*cy)`).
+    let xz = best_u[0].hypot(best_u[2]);
+    let yaw_deg = (-best_u[1]).atan2(xz).to_degrees();
+    let pitch_deg = if xz > 1e-6 { (-best_u[2]).atan2(best_u[0]).to_degrees() } else { 0.0 };
+    let r = ue_pitch_yaw_rows(pitch_deg, yaw_deg);
+    let rel_loc = [
+        -s * (c[0] * r[0] + c[1] * r[3] + c[2] * r[6]),
+        -s * (c[0] * r[1] + c[1] * r[4] + c[2] * r[7]),
+        -s * (c[0] * r[2] + c[1] * r[5] + c[2] * r[8]),
+    ];
+    Some(AlignedMeshXform { scale: s, rot: (pitch_deg, yaw_deg, 0.0), loc: rel_loc })
 }
 
 /// Builds a native MVS Classic projectile `ActorDef` (used for `CustomProjectileA_C` Stake and `CustomProjectileB_C`
-/// Dark Wind / Amp) that moves, hits, knocks back, and renders its real converted UE5 3D `SkeletalMesh` centered,
-/// scaled to `target_size` cm, and optionally oriented horizontally along its flight velocity.
+/// Dark Wind Tornado) that moves, hits, knocks back, and renders its aligned UE5 `SkeletalMesh` and/or Open Beta
+/// `ParticleSystem` VFX.
 #[allow(clippy::too_many_arguments)]
 fn build_custom_projectile_def(
-    mesh_short: &str,
+    mesh_short: Option<&str>,
     mesh: Option<&UeSkeletalMesh>,
+    particle_vfx: Option<&str>,
+    particle_scale: f64,
     damage: f64,
     base_kb: f64,
     kb_scaling: f64,
@@ -1197,6 +1447,8 @@ fn build_custom_projectile_def(
     destroy_on_env: bool,
     target_size: f64,
     orient_along_flight: bool,
+    aim_down_vel: bool,
+    on_hit_vfx: Option<&str>,
 ) -> ActorDef {
     let mut kb_vec = DataProps::new();
     kb_vec.insert("X".into(), DataValue::Num(kb_dir.0));
@@ -1214,6 +1466,9 @@ fn build_custom_projectile_def(
     hit_dmg.insert("KBI_Multiplier".into(), DataValue::Num(1.0));
     hit_dmg.insert("HitEachActorOnlyOnce".into(), DataValue::Bool(true));
     hit_dmg.insert("PlayOnHitEffects".into(), DataValue::Bool(true));
+    if let Some(vfx) = on_hit_vfx {
+        hit_dmg.insert("OnHitEffectOverride".into(), DataValue::Str(vfx.to_owned()));
+    }
 
     let mut p = DataProps::new();
     p.insert("EnableProjectileMovement".into(), DataValue::Bool(true));
@@ -1224,6 +1479,9 @@ fn build_custom_projectile_def(
     p.insert("DestroyOnHitHeavyProjectile".into(), DataValue::Bool(true));
     p.insert("MaxLifetime".into(), DataValue::Num(max_lifetime));
     p.insert("ProjectileAttackType".into(), DataValue::Num(0.0));
+    if aim_down_vel {
+        p.insert("AimDownProjectileMovement".into(), DataValue::Bool(true));
+    }
     p.insert("HitBoxDamage".into(), DataValue::Obj(hit_dmg));
 
     let mut plat_resp = DataProps::new();
@@ -1250,48 +1508,49 @@ fn build_custom_projectile_def(
     hitbox.insert("ComponentTags".into(), DataValue::Arr(vec![DataValue::Str("HitBox".into())]));
     hitbox.insert("SphereRadius".into(), DataValue::Num(sphere_radius));
 
-    let (scale, rel_rot, rel_loc): (f64, (f64, f64, f64), [f64; 3]) =
-        if let Some((c, ext)) = mesh.and_then(mesh_lod0_bounds) {
-            let max_dim = ext[0].max(ext[1]).max(ext[2]);
-            let s = if max_dim > 1.0 { (target_size / max_dim).clamp(0.12, 3.5) } else { 1.0 };
-            if orient_along_flight && ext[2] > ext[0].max(ext[1]) * 1.35 {
-                // Modeled vertically along +Z: Pitch = -90° maps local +Z to flight forward +X.
-                (s, (-90.0, 0.0, 0.0), [-s * c[2], -s * c[1], s * c[0]])
-            } else if orient_along_flight && ext[1] > ext[0].max(ext[2]) * 1.35 {
-                // Modeled along +Y: Yaw = -90° maps local +Y to flight forward +X.
-                (s, (0.0, -90.0, 0.0), [-s * c[1], s * c[0], -s * c[2]])
-            } else {
-                (s, (0.0, 0.0, 0.0), [-s * c[0], -s * c[1], -s * c[2]])
-            }
-        } else {
-            (1.0, (0.0, 0.0, 0.0), [0.0, 0.0, 0.0])
-        };
-
-    let mut rel_scale = DataProps::new();
-    rel_scale.insert("X".into(), DataValue::Num(scale));
-    rel_scale.insert("Y".into(), DataValue::Num(scale));
-    rel_scale.insert("Z".into(), DataValue::Num(scale));
-    let mut rel_loc_p = DataProps::new();
-    rel_loc_p.insert("X".into(), DataValue::Num(rel_loc[0]));
-    rel_loc_p.insert("Y".into(), DataValue::Num(rel_loc[1]));
-    rel_loc_p.insert("Z".into(), DataValue::Num(rel_loc[2]));
-    let mut skel_comp = DataProps::new();
-    skel_comp.insert("SkeletalMesh".into(), DataValue::Str(mesh_short.to_owned()));
-    skel_comp.insert("RelativeLocation".into(), DataValue::Obj(rel_loc_p));
-    skel_comp.insert("RelativeScale3D".into(), DataValue::Obj(rel_scale));
-    if rel_rot.0.abs() > 1e-3 || rel_rot.1.abs() > 1e-3 || rel_rot.2.abs() > 1e-3 {
-        let mut rot_p = DataProps::new();
-        rot_p.insert("Pitch".into(), DataValue::Num(rel_rot.0));
-        rot_p.insert("Yaw".into(), DataValue::Num(rel_rot.1));
-        rot_p.insert("Roll".into(), DataValue::Num(rel_rot.2));
-        skel_comp.insert("RelativeRotation".into(), DataValue::Obj(rot_p));
-    }
-
     let mut components = DataProps::new();
     components.insert("Capsule".into(), DataValue::Obj(capsule));
     components.insert("ProjectileMovement".into(), DataValue::Obj(pmv));
     components.insert("HitBox".into(), DataValue::Obj(hitbox));
-    components.insert("SkeletalMesh".into(), DataValue::Obj(skel_comp));
+
+    if let Some(ms) = mesh_short {
+        let AlignedMeshXform { scale, rot: rel_rot, loc: rel_loc } = mesh
+            .and_then(|m| mesh_principal_axis_rot(m, target_size, orient_along_flight))
+            .unwrap_or(AlignedMeshXform { scale: 1.0, rot: (0.0, 0.0, 0.0), loc: [0.0, 0.0, 0.0] });
+
+        let mut rel_scale = DataProps::new();
+        rel_scale.insert("X".into(), DataValue::Num(scale));
+        rel_scale.insert("Y".into(), DataValue::Num(scale));
+        rel_scale.insert("Z".into(), DataValue::Num(scale));
+        let mut rel_loc_p = DataProps::new();
+        rel_loc_p.insert("X".into(), DataValue::Num(rel_loc[0]));
+        rel_loc_p.insert("Y".into(), DataValue::Num(rel_loc[1]));
+        rel_loc_p.insert("Z".into(), DataValue::Num(rel_loc[2]));
+        let mut skel_comp = DataProps::new();
+        skel_comp.insert("SkeletalMesh".into(), DataValue::Str(ms.to_owned()));
+        skel_comp.insert("RelativeLocation".into(), DataValue::Obj(rel_loc_p));
+        skel_comp.insert("RelativeScale3D".into(), DataValue::Obj(rel_scale));
+        if rel_rot.0.abs() > 1e-3 || rel_rot.1.abs() > 1e-3 || rel_rot.2.abs() > 1e-3 {
+            let mut rot_p = DataProps::new();
+            rot_p.insert("Pitch".into(), DataValue::Num(rel_rot.0));
+            rot_p.insert("Yaw".into(), DataValue::Num(rel_rot.1));
+            rot_p.insert("Roll".into(), DataValue::Num(rel_rot.2));
+            skel_comp.insert("RelativeRotation".into(), DataValue::Obj(rot_p));
+        }
+        components.insert("SkeletalMesh".into(), DataValue::Obj(skel_comp));
+    }
+
+    if let Some(vfx) = particle_vfx {
+        let mut pscale = DataProps::new();
+        pscale.insert("X".into(), DataValue::Num(particle_scale));
+        pscale.insert("Y".into(), DataValue::Num(particle_scale));
+        pscale.insert("Z".into(), DataValue::Num(particle_scale));
+        let mut ps = DataProps::new();
+        ps.insert("Template".into(), DataValue::Str(vfx.to_owned()));
+        ps.insert("RelativeScale3D".into(), DataValue::Obj(pscale));
+        ps.insert("bVisible".into(), DataValue::Bool(true));
+        components.insert("ParticleSystem".into(), DataValue::Obj(ps));
+    }
 
     ActorDef { p, components, supers: Some("SpawnedActorParent_C".into()), ifaces: Some("BPI_Projectiles_C".into()) }
 }
@@ -1341,8 +1600,160 @@ fn is_generic_combat_notify(cls: &str) -> bool {
         || low.contains("buttonpressed")
 }
 
+fn is_donor_variant_cond(c: &str) -> bool {
+    let l = c.to_ascii_lowercase();
+    l.contains("ragecondition")
+        || l.contains("rockequipped")
+        || l.contains("extrahungry")
+        || l.contains("allieswithindash")
+        || l.contains("shirtnotequipped")
+        || l.contains("smoothmoves")
+        || l.contains("haseducated")
+        || l.contains("satchelequipped")
+        || l.contains("pieequipped")
+        || l.contains("fighterholdingenemy")
+        || l.contains("holdingenemy")
+}
+
+fn is_universal_branch_cond(c: &str) -> bool {
+    matches!(
+        c,
+        "PlayerOnGroundCondition_C"
+            | "PlayerInAirCondition_C"
+            | "AirSpecialLimitCondition_C"
+            | "DownStickCondition_C"
+            | "OppositeFacingStickCondition_C"
+            | "CurrentAttackHitCondition_C"
+            | "CurrentAttackNotHitCondition_C"
+            | "NotFlyingCondition_C"
+            | "NotMinionCondition_C"
+    )
+}
+
+fn attack_entry_to_value(e: &AttackEntry) -> DataValue {
+    let mut o = DataProps::new();
+    o.insert("RequiredButtonInput".into(), DataValue::Num(f64::from(e.required_button_input)));
+    o.insert("RequiredDirectionInput".into(), DataValue::Num(f64::from(e.required_direction_input)));
+    o.insert("AttackMontage".into(), DataValue::Str(e.attack_montage.clone()));
+    if let Some(slot) = e.ability_slot {
+        o.insert("AbilitySlot".into(), DataValue::Num(f64::from(slot)));
+    }
+    o.insert("DisplayName".into(), e.display_name.as_ref().map_or(DataValue::Null, |s| DataValue::Str(s.clone())));
+    o.insert(
+        "Conditions".into(),
+        DataValue::Arr(
+            e.conditions.iter().map(|c| c.as_ref().map_or(DataValue::Null, |s| DataValue::Str(s.clone()))).collect(),
+        ),
+    );
+    o.insert("AllowPreAttackRotation".into(), DataValue::Bool(e.allow_pre_attack_rotation));
+    DataValue::Obj(o)
+}
+
+fn sanitize_pawn_attack_tables(pawn: &mut DataProps) {
+    for key in ["AttacksNormalGround", "AttacksNormalAir", "AttacksSpecialGround", "AttacksSpecialAir"] {
+        let Some(val) = pawn.get(key).cloned() else { continue };
+        let Ok(rows) = mvs_data::value::from_value::<Vec<AttackEntry>>(val) else { continue };
+        let mut has_plain: IndexSet<(i32, i32)> = IndexSet::new();
+        let mut last_idx: IndexMap<(i32, i32), usize> = IndexMap::new();
+        for (i, r) in rows.iter().enumerate() {
+            let k = (r.required_button_input, r.required_direction_input);
+            last_idx.insert(k, i);
+            if !r.conditions.iter().flatten().any(|c| is_donor_variant_cond(c)) {
+                has_plain.insert(k);
+            }
+        }
+        let mut cleaned: Vec<DataValue> = Vec::with_capacity(rows.len());
+        for (i, mut r) in rows.into_iter().enumerate() {
+            let k = (r.required_button_input, r.required_direction_input);
+            let is_variant = r.conditions.iter().flatten().any(|c| is_donor_variant_cond(c));
+            if is_variant && (has_plain.contains(&k) || last_idx.get(&k) != Some(&i)) {
+                continue;
+            }
+            r.conditions.retain(|c| c.as_deref().is_some_and(is_universal_branch_cond));
+            r.ability_slot = None;
+            cleaned.push(attack_entry_to_value(&r));
+        }
+        pawn.insert(key.into(), DataValue::Arr(cleaned));
+    }
+}
+
+/// Drops donor-specific variant rows (Shaggy Rage/Sandwich/Perk overrides) and clears donor cooldown/ability gates on
+/// the 4 pawn free-attack tables and `branch_groups` so every Marceline normal and special triggers cleanly!
+fn sanitize_donor_attack_tables(cd: &mut CharData) {
+    sanitize_pawn_attack_tables(&mut cd.fighter.pawn);
+    for (bg_name, bg) in &mut cd.fighter.branch_groups {
+        let bg_air = bg_name.to_ascii_lowercase().contains("air");
+        let Some(branches) = &mut bg.branches else { continue };
+        let mut has_plain: IndexSet<(String, String, bool)> = IndexSet::new();
+        let mut last_idx: IndexMap<(String, String, bool), usize> = IndexMap::new();
+        let key_of = |br: &mvs_data::fighter::Branch| -> (String, String, bool) {
+            let air = br.conditions.iter().flatten().any(|c| c.to_ascii_lowercase().contains("air"))
+                || (!br.conditions.iter().flatten().any(|c| c.to_ascii_lowercase().contains("ground")) && bg_air);
+            (br.button.clone(), br.direction.clone(), air)
+        };
+        for (i, br) in branches.iter().enumerate() {
+            let k = key_of(br);
+            last_idx.insert(k.clone(), i);
+            if !br.conditions.iter().flatten().any(|c| is_donor_variant_cond(c)) {
+                has_plain.insert(k);
+            }
+        }
+        let mut kept = Vec::with_capacity(branches.len());
+        for (i, mut br) in std::mem::take(branches).into_iter().enumerate() {
+            let k = key_of(&br);
+            let is_variant = br.conditions.iter().flatten().any(|c| is_donor_variant_cond(c));
+            if is_variant && (has_plain.contains(&k) || last_idx.get(&k) != Some(&i)) {
+                continue;
+            }
+            br.conditions.retain(|c| c.as_deref().is_some_and(is_universal_branch_cond));
+            br.ability_slot = None;
+            kept.push(br);
+        }
+        *branches = kept;
+    }
+}
+
+fn collect_pawn_attack_slots(pawn: &DataProps, slots: &mut IndexMap<String, MoveSlot>) {
+    for (key, is_air, default_btn) in [
+        ("AttacksNormalGround", false, "Attack"),
+        ("AttacksNormalAir", true, "Attack"),
+        ("AttacksSpecialGround", false, "SpecialAttack"),
+        ("AttacksSpecialAir", true, "SpecialAttack"),
+    ] {
+        let Some(val) = pawn.get(key).cloned() else { continue };
+        let Ok(rows) = mvs_data::value::from_value::<Vec<AttackEntry>>(val) else { continue };
+        for r in rows {
+            if r.attack_montage.is_empty() {
+                continue;
+            }
+            let button = match r.required_button_input {
+                0 => "Attack",
+                1 => "SpecialAttack",
+                _ => default_btn,
+            };
+            let direction = match r.required_direction_input {
+                0 => "Up",
+                1 => "Down",
+                2 | 6 | 7 => "Forward",
+                3 | 8 | 9 => "Back",
+                _ => "Neutral",
+            };
+            slots.entry(r.attack_montage).or_insert_with(|| MoveSlot {
+                is_air,
+                button: button.into(),
+                direction: direction.into(),
+                combo_step: 1,
+            });
+        }
+    }
+}
+
 fn collect_branch_move_slots(cd: &CharData) -> IndexMap<String, MoveSlot> {
     let mut slots: IndexMap<String, MoveSlot> = IndexMap::new();
+    // Scan the 4 pawn free-attack tables FIRST so Ground/Air Specials (e.g. Shaggy_GrabSandwich, Shaggy_Charge,
+    // Shaggy_Air_Fall_Smash) that don't appear in branch_groups ALWAYS get their exact (air, button, direction) slot!
+    collect_pawn_attack_slots(&cd.fighter.pawn, &mut slots);
+
     for (bg_name, bg) in &cd.fighter.branch_groups {
         let bg_air = bg_name.to_ascii_lowercase().contains("air");
         let Some(branches) = &bg.branches else { continue };
@@ -1485,6 +1896,7 @@ fn pick_montage_for_slot<'a>(
                 &["attack_special_forward_montage", "attack_special_forward", "special_forward"]
             } else {
                 &[
+                    "attack_special_forward_intro",
                     "attack_special_neutral",
                     "neutral_special",
                     "special_neutral",
@@ -1572,11 +1984,14 @@ fn patch_char_data(
     animations: &IndexMap<String, Vec<u8>>,
     anim_metas: &[ConvertedAnimMeta],
     decoded_montages: &[DecodedMontage],
+    vfx: &BaseVfxPalette,
 ) -> PatchSummary {
     let mut summary = PatchSummary::default();
     cd.key = char_key.to_owned();
     // Use generic NO_HOOKS + CUSTOM_GENERIC curve-driven face hook instead of Shaggy's hooks.
     cd.custom = Some(CustomCharMeta { base_hooks: None, base_render: None, source: Some("relaunch".into()) });
+    cd.def.rock = false;
+    sanitize_donor_attack_tables(cd);
 
     // Rebuild skeleton metadata from the Relaunch character's own skeleton so donor virtual_bones,
     // sockets, and mismatched mirror maps never distort bone poses.
@@ -1791,41 +2206,50 @@ fn patch_char_data(
     summary.stake_mesh = Some(stake_mesh_short.clone());
     summary.amp_mesh = Some(amp_mesh_short.clone());
 
-    // Register CustomProjectileA_C (Stake Throw: auto-centered, ~72 cm, horizontal along velocity!) and
-    // CustomProjectileB_C (Dark Wind / Amp wave: auto-centered, ~85 cm) in cd.fighter.actors!
+    // Register CustomProjectileA_C (Stake Throw: PCA-aligned ~62 cm wooden stake + trail VFX, aims down velocity!)
+    // and CustomProjectileB_C (Dark Wind Tornado: swirling Tornado ParticleSystem VFX, no speaker box!).
     let actor_defs = cd.fighter.actors.get_or_insert_with(IndexMap::new);
     actor_defs.insert(
         "CustomProjectileA_C".into(),
         build_custom_projectile_def(
-            &stake_mesh_short,
+            Some(&stake_mesh_short),
             mesh_meta.get(&stake_proj_path),
+            vfx.trail.as_deref(),
+            0.9,
             6.5,
             1200.0,
             12.5,
             (0.92, 0.39),
             40.0,
-            0.06,
+            0.05,
             2.0,
             true,
-            72.0,
+            62.0,
             true,
+            true,
+            vfx.hit_normal.as_deref(),
         ),
     );
+    let tornado_mesh = if vfx.tornado.is_some() { None } else { Some(amp_mesh_short.as_str()) };
     actor_defs.insert(
         "CustomProjectileB_C".into(),
         build_custom_projectile_def(
-            &amp_mesh_short,
-            mesh_meta.get(&amp_proj_path),
-            7.0,
-            1350.0,
-            13.5,
-            (0.90, 0.44),
-            52.0,
+            tornado_mesh,
+            tornado_mesh.and_then(|_| mesh_meta.get(&amp_proj_path)),
+            vfx.tornado.as_deref(),
+            1.65,
+            7.5,
+            1400.0,
+            14.0,
+            (0.88, 0.47),
+            62.0,
             0.0,
             2.2,
             false,
             85.0,
             false,
+            false,
+            vfx.hit_big.as_deref(),
         ),
     );
 
@@ -2064,16 +2488,8 @@ fn patch_char_data(
                     rate: 1.0,
                     loops: 1.0,
                 };
-                if let Some(slot) = mtg.slots.first_mut() {
-                    slot.segments = vec![seg];
-                } else {
-                    mtg.slots.push(Slot {
-                        slot: "DefaultSlot".into(),
-                        segments: vec![seg],
-                        empty_segments: None,
-                        additive: None,
-                    });
-                }
+                let slot_name = mtg.slots.first().map_or_else(|| "DefaultSlot".into(), |s| s.slot.clone());
+                mtg.slots = vec![Slot { slot: slot_name, segments: vec![seg], empty_segments: None, additive: None }];
                 mtg.notifies
                     .retain(|n| is_generic_combat_notify(&n.cls) && !n.cls.to_ascii_lowercase().contains("hitframe"));
                 summary.move_bindings.push(format!("[NAV] {mname} -> {nav_clip} (len={clip_len:.2}s)"));
@@ -2112,8 +2528,16 @@ fn patch_char_data(
                             String::new()
                         };
                         summary.sample_colliders.push(format!(
-                            "{}(bone={:?}, off=({:.0},{:.0}), r={:.0}, hx={:.0}, hh={:.0}{fields})",
-                            src.asset_name, c.bone, c.offset[0], c.offset[2], c.radius, c.half_x, c.half_height
+                            "{}(bone={:?}, end={:?}, off=({:.0},{:.0}), r={:.0}, hx={:.0}, hh={:.0}, rot={:.0}{fields})",
+                            src.asset_name,
+                            c.bone,
+                            c.bone_end,
+                            c.offset[0],
+                            c.offset[2],
+                            c.radius,
+                            c.half_x,
+                            c.half_height,
+                            c.rotation_deg
                         ));
                     }
                 }
@@ -2152,8 +2576,13 @@ fn patch_char_data(
     let mut stake2_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
     let mut speaker_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
     if let Some(bm) = body_mesh {
-        let m_scale =
+        // Relaunch character rigs are ~15% taller than Open Beta fighters (e.g. Shaggy): scale down to 0.85x so
+        // Marceline's visual height, hurtboxes, and hitboxes match Open Beta roster proportions while boots stay flush.
+        let donor_scale =
             if cd.boxes.mesh_scale.is_finite() && cd.boxes.mesh_scale > 0.1 { cd.boxes.mesh_scale } else { 1.0 };
+        let m_scale = (donor_scale * 0.85).clamp(0.75, 0.90);
+        cd.def.mesh_scale = m_scale;
+        summary.mesh_scale = m_scale;
         let m_z = if cd.boxes.mesh_z.is_finite() { cd.boxes.mesh_z } else { -cd.def.cap_half };
         let shapes = build_default_shapes(
             &bm.ref_skeleton,
@@ -2234,18 +2663,27 @@ fn patch_char_data(
     let gnd_evade_bg = pick_evade_branch_group(false);
     let air_evade_bg = pick_evade_branch_group(true);
 
+    let find_valid_clip = |suffixes: &[&str]| -> Option<(String, f64)> {
+        for suf in suffixes {
+            if let Some(a) = anim_metas.iter().find(|a| a.asset_name.to_ascii_lowercase().ends_with(suf)) {
+                return Some((a.asset_name.clone(), a.length.max(0.1)));
+            }
+        }
+        None
+    };
+
     for (mname, src_idx) in combat_bindings {
         let Some(mtg) = cd.fighter.montages.get_mut(&mname) else { continue };
         let src = &decoded_montages[src_idx];
         let slot_info = move_slots.get(&mname);
-        let usable_segs: Vec<Segment> =
+        let mut usable_segs: Vec<Segment> =
             src.segments.iter().filter(|s| valid_clips.contains(s.anim.as_str())).cloned().collect();
         if usable_segs.is_empty() {
             continue;
         }
 
         let old_len = mtg.length.max(0.05);
-        let raw_len = src.length.max(0.1);
+        let mut raw_len = src.length.max(0.1);
         let src_low = src.asset_name.to_ascii_lowercase();
         let ml = mname.to_ascii_lowercase();
         let is_air_slot = slot_info.map_or_else(|| src_low.contains("air") || ml.contains("air"), |sl| sl.is_air);
@@ -2256,86 +2694,202 @@ fn patch_char_data(
             .is_some_and(|sl| sl.button.to_ascii_lowercase().contains("attack") || is_special_slot)
             || !src.combat.hitboxes.is_empty()
             || ml.contains("fall_smash");
-        let slot_hint = HitSlotHint {
+        let base_slot_hint = HitSlotHint {
             is_air: is_air_slot,
             is_special: is_special_slot,
             combo_step: slot_info.map_or(0, |sl| sl.combo_step),
             direction: slot_info.map_or("", |sl| sl.direction.as_str()),
+            is_multi_hit_linker: false,
+            on_hit_vfx_big: vfx.hit_big.as_deref(),
+            on_hit_vfx_normal: vfx.hit_normal.as_deref(),
         };
-        let dir_low = slot_hint.direction.to_ascii_lowercase();
+        let dir_low = base_slot_hint.direction.to_ascii_lowercase();
         let is_up_special = is_special_slot && (dir_low.contains("up") || src_low.contains("special_up"));
         let is_down_special =
             is_special_slot && (dir_low.contains("down") || src_low.contains("special_down")) && !ml.contains("land");
+        let is_gnd_neutral_special = is_special_slot
+            && !is_air_slot
+            && (dir_low.contains("neutral") || dir_low.is_empty() || src_low.contains("special_forward_intro"));
+        let is_air_neutral_special = is_special_slot
+            && is_air_slot
+            && (dir_low.contains("neutral") || dir_low.is_empty() || src_low.contains("air_neutral_special"));
         let is_side_special = is_special_slot
-            && (dir_low.contains("forward") || dir_low.contains("side") || src_low.contains("special_forward"));
+            && !is_up_special
+            && !is_down_special
+            && !is_gnd_neutral_special
+            && !is_air_neutral_special
+            && (dir_low.contains("forward")
+                || dir_low.contains("side")
+                || dir_low.contains("back")
+                || src_low.contains("special_forward"));
         let is_air_neutral_atk =
             !is_special_slot && is_air_slot && (dir_low.contains("neutral") || src_low.contains("attack_air_neutral"));
-
-        // Detect exact UE5 curve-driven visibility windows for Axe Bass, Speakers, Demon/Bat, Wings, Stake 1 & Stake 2.
-        let mut g_spans = map_clip_spans_to_montage(&usable_segs, &guitar_windows, raw_len);
-        if g_spans.is_empty() && (src_low.contains("guitar") || src_low.contains("bass")) {
-            g_spans.push((0.02, (raw_len - 0.04).max(0.1)));
-        }
-        let uses_guitar = !g_spans.is_empty();
-        let d_spans = map_clip_spans_to_montage(&usable_segs, &demon_windows, raw_len);
-        let w_spans = map_clip_spans_to_montage(&usable_segs, &wings_windows, raw_len);
-        let s1_spans = map_clip_spans_to_montage(&usable_segs, &stake1_windows, raw_len);
-        let s2_spans = map_clip_spans_to_montage(&usable_segs, &stake2_windows, raw_len);
-        let spk_spans = map_clip_spans_to_montage(&usable_segs, &speaker_windows, raw_len);
-
-        // Compute the true active combat end time so multi-second UE5 recovery tails don't trap the fighter!
-        let first_hit_t = src.combat.hitboxes.iter().map(|h| h.t).fold(f64::INFINITY, f64::min);
-        let mut last_active_end = src.combat.hitboxes.iter().map(|h| h.t + h.dur).fold(0.0_f64, f64::max);
-        for mv in &src.combat.moves {
-            last_active_end = last_active_end.max(mv.t + mv.dur);
-        }
-        for sp in &src.combat.spawns {
-            last_active_end = last_active_end.max(sp.t + sp.dur);
-        }
-        let mut new_len = if is_attack_slot && last_active_end > 0.05 && raw_len > last_active_end + 0.55 {
-            (last_active_end + 0.38).clamp(0.42, raw_len)
-        } else if is_attack_slot && last_active_end <= 0.05 && raw_len > 1.25 {
-            1.05
-        } else {
-            raw_len
-        };
-        if is_up_special {
-            new_len = new_len.min(1.15);
-        } else if is_down_special {
-            new_len = new_len.min(if is_air_slot { 1.10 } else { 1.15 });
-        } else if is_side_special {
-            new_len = new_len.min(1.20);
-        }
-        let scale = new_len / old_len;
-        mtg.length = new_len;
-        mtg.rate_scale = src.rate_scale;
-
-        if let Some(slot) = mtg.slots.first_mut() {
-            slot.segments = usable_segs;
-        } else {
-            mtg.slots.push(Slot {
-                slot: "DefaultSlot".into(),
-                segments: usable_segs,
-                empty_segments: None,
-                additive: None,
-            });
-        }
-
-        // Determine if this Marceline move actually has a charge in UE5 (never inherit Shaggy's Rage Charge loop or
-        // force max charge on non-chargeable moves like Jab 1/2/3!).
+        let is_gnd_down_atk =
+            !is_special_slot && !is_air_slot && (dir_low.contains("down") || src_low.contains("attack_down"));
+        let is_gnd_neutral_atk =
+            !is_special_slot && !is_air_slot && (dir_low.contains("neutral") || src_low.contains("attack_neutral"));
+        let is_air_forward_atk = !is_special_slot
+            && is_air_slot
+            && (dir_low.contains("forward")
+                || dir_low.contains("side")
+                || dir_low.contains("back")
+                || src_low.contains("air_forward"));
         let is_jab_step = !is_air_slot
             && !is_special_slot
-            && (slot_hint.combo_step >= 1
-                && (src_low.contains("combo_01")
+            && (base_slot_hint.combo_step >= 1
+                && (dir_low.contains("forward")
+                    || dir_low.contains("side")
+                    || dir_low.contains("back")
+                    || src_low.contains("combo_01")
                     || src_low.contains("combo_02")
                     || src_low.contains("combo_03")
                     || src_low.contains("combo1")
                     || src_low.contains("combo2")
                     || src_low.contains("combo3")));
+
+        // Stitch verified Relaunch multi-phase special clips directly so long multi-section UE5 montages (3.15s–3.33s)
+        // play their full Intro -> Loop -> Hit / Grab -> Slap / Bat Flap cleanly without getting chopped!
+        let mut stitched_special = false;
+        let mut forced_len: Option<f64> = None;
+        let make_seg = |anim: String, start: f64, dur: f64, clip_len: f64| -> Segment {
+            let rate = (clip_len / dur.max(0.08)).clamp(0.75, 1.8);
+            let a1 = (dur * rate).min(clip_len).max(0.05);
+            Segment { anim, anim_type: "AnimSequence".into(), start, a0: 0.0, a1, rate, loops: 1.0 }
+        };
+        if is_down_special {
+            let intro = if is_air_slot {
+                find_valid_clip(&["_attack_special_air_down_intro", "_attack_special_down_intro"])
+            } else {
+                find_valid_clip(&["_attack_special_down_intro"])
+            };
+            let loop_c = find_valid_clip(&["_attack_special_down_loop"]);
+            let hit_c = find_valid_clip(&["_attack_special_down_hit"]);
+            if let (Some((ic, il)), Some((lc, ll)), Some((hc, hl))) = (intro, loop_c, hit_c) {
+                if is_air_slot {
+                    usable_segs =
+                        vec![make_seg(ic, 0.0, 0.24, il), make_seg(lc, 0.24, 0.34, ll), make_seg(hc, 0.58, 0.30, hl)];
+                    forced_len = Some(0.88);
+                } else {
+                    usable_segs =
+                        vec![make_seg(ic, 0.0, 0.32, il), make_seg(lc, 0.32, 0.32, ll), make_seg(hc, 0.64, 0.34, hl)];
+                    forced_len = Some(0.98);
+                }
+                raw_len = forced_len.unwrap();
+                stitched_special = true;
+            }
+        } else if is_side_special && is_air_slot {
+            let intro = find_valid_clip(&["_attack_air_special_forward_intro"]);
+            let hit_c = find_valid_clip(&["_attack_air_special_forward_hit"]);
+            if let (Some((ic, il)), Some((hc, hl))) = (intro, hit_c) {
+                usable_segs = vec![make_seg(ic, 0.0, 0.42, il), make_seg(hc, 0.42, 0.54, hl)];
+                forced_len = Some(0.96);
+                raw_len = 0.96;
+                stitched_special = true;
+            }
+        } else if is_side_special && !is_air_slot {
+            if let Some((fc, fl)) = find_valid_clip(&["_attack_special_forward"]) {
+                let len = fl.clamp(0.78, 1.02);
+                usable_segs = vec![make_seg(fc, 0.0, len, fl)];
+                forced_len = Some(len);
+                raw_len = len;
+                stitched_special = true;
+            }
+        } else if is_up_special {
+            let clip = if is_air_slot {
+                find_valid_clip(&["_attack_air_special_up", "_attack_special_up"])
+            } else {
+                find_valid_clip(&["_attack_special_up", "_attack_air_special_up"])
+            };
+            if let Some((uc, ul)) = clip {
+                let len = ul.clamp(0.72, 0.86);
+                usable_segs = vec![make_seg(uc, 0.0, len, ul)];
+                forced_len = Some(len);
+                raw_len = len;
+                stitched_special = true;
+            }
+        }
+
+        // Compute the true active combat end time so multi-second UE5 recovery tails don't trap the fighter!
+        let first_hit_t = if stitched_special {
+            f64::INFINITY
+        } else {
+            src.combat.hitboxes.iter().map(|h| h.t).fold(f64::INFINITY, f64::min)
+        };
+        let mut last_active_end = if stitched_special {
+            0.0_f64
+        } else {
+            src.combat.hitboxes.iter().map(|h| h.t + h.dur).fold(0.0_f64, f64::max)
+        };
+        if !stitched_special {
+            for mv in &src.combat.moves {
+                last_active_end = last_active_end.max(mv.t + mv.dur);
+            }
+            for sp in &src.combat.spawns {
+                last_active_end = last_active_end.max(sp.t + sp.dur);
+            }
+        }
+        let mut new_len = if let Some(fl) = forced_len {
+            fl
+        } else if is_air_neutral_atk {
+            raw_len.clamp(0.60, 0.86)
+        } else if is_gnd_neutral_special {
+            raw_len.clamp(0.68, 0.85)
+        } else if is_air_neutral_special {
+            let target = if last_active_end > 0.08 { last_active_end + 0.18 } else { 0.82 };
+            target.clamp(0.55, 0.90).min(raw_len)
+        } else if is_attack_slot && last_active_end > 0.05 && raw_len > last_active_end + 0.28 {
+            // Snappy Open Beta endlag (~11 frames past last active hitbox) for crisp aerials & ground normals.
+            (last_active_end + 0.18).clamp(0.40, raw_len)
+        } else if is_attack_slot && last_active_end <= 0.05 && raw_len > 1.10 {
+            0.90
+        } else {
+            raw_len
+        };
+        if is_up_special {
+            new_len = new_len.min(0.88);
+        } else if is_down_special {
+            new_len = new_len.min(if is_air_slot { 0.90 } else { 1.00 });
+        } else if is_side_special {
+            new_len = new_len.min(1.04);
+        }
+
+        // Detect exact UE5 curve-driven visibility windows AFTER stitching `usable_segs`!
+        let mut g_spans = map_clip_spans_to_montage(&usable_segs, &guitar_windows, new_len);
+        if g_spans.is_empty()
+            && (is_gnd_neutral_special
+                || is_air_forward_atk
+                || is_gnd_down_atk
+                || src_low.contains("guitar")
+                || src_low.contains("bass"))
+        {
+            g_spans.push((0.0, (new_len - 0.04).max(0.10)));
+        }
+        let uses_guitar = !g_spans.is_empty();
+        let d_spans = map_clip_spans_to_montage(&usable_segs, &demon_windows, new_len);
+        let w_spans = map_clip_spans_to_montage(&usable_segs, &wings_windows, new_len);
+        let s1_spans = map_clip_spans_to_montage(&usable_segs, &stake1_windows, new_len);
+        let s2_spans = map_clip_spans_to_montage(&usable_segs, &stake2_windows, new_len);
+        let spk_spans = map_clip_spans_to_montage(&usable_segs, &speaker_windows, new_len);
+
+        let scale = new_len / old_len;
+        mtg.length = new_len;
+        mtg.rate_scale = if stitched_special { 1.0 } else { src.rate_scale };
+
+        // Replace ALL donor slots (e.g. Shaggy's split KickGround/KickAir tracks) with a single DefaultSlot so
+        // MontagePlayer::slot_for never falls back to an unpatched secondary donor track!
+        mtg.slots =
+            vec![Slot { slot: "DefaultSlot".into(), segments: usable_segs, empty_segments: None, additive: None }];
+
+        // NEVER put a Charge section jump on ANY Special, Jab 1-3, or Ground Down Attack (where Hit 1 must come out
+        // immediately and be jump-cancelable!). Only genuinely chargeable normals (Up Attack, Ground Neutral, Air
+        // Forward, Air Neutral Stake Throw) wire early-release Charge -> Release!
         let has_ue5_charge = !is_jab_step
+            && !is_special_slot
+            && !is_gnd_down_atk
             && (!src.combat.charges.is_empty()
                 || src.sections.iter().any(|s| s.name.to_ascii_lowercase().contains("charge"))
-                || src_low.contains("charge"));
+                || src_low.contains("charge")
+                || is_air_neutral_atk);
 
         // Strip donor-specific notifies, old hitframes, old submesh/spawner notifies, and stale charge/section-jump
         // notifies (we re-emit clean early-release + dodge-cancelable charges below whenever `has_ue5_charge` is true).
@@ -2345,15 +2899,33 @@ fn patch_char_data(
                 && !nl.contains("hitframe")
                 && !nl.contains("submesh")
                 && !nl.contains("spawner")
+                && !nl.contains("activatespawned")
                 && !nl.contains("chargingattack")
                 && !nl.contains("chargeholdui")
                 && !nl.contains("sectionjump")
                 && !nl.contains("buttonhold")
                 && !nl.contains("buttonpressed")
         });
-        // Replace donor Shaggy movement/gravity notifies whenever UE5 provided real moves OR on Marceline's custom
-        // Up/Down Special physics (so Shaggy's stall/launch never freezes Marceline midair!).
-        if !src.combat.moves.is_empty() || is_up_special || is_down_special {
+        // CRITICAL: Strip donor Shaggy abort notifies on Specials:
+        // - MovementStopAnim / CrouchStopAnim on ALL specials (prevents holding a direction from aborting Stance Swap
+        //   or Bat specials);
+        // - OffGroundStopAnim / AerialAttack / StopWalkOffEdge on leaping/flying Bat specials so leaving the floor on
+        //   Ground Up/Down/Side Special or landing on Air Down Special NEVER aborts the montage mid-move!
+        if is_special_slot {
+            let strip_air_gnd = is_up_special || is_down_special || is_side_special;
+            mtg.notifies.retain(|n| {
+                let nl = n.cls.to_ascii_lowercase();
+                !nl.contains("movementstopanim")
+                    && !nl.contains("crouchstopanim")
+                    && (!strip_air_gnd
+                        || (!nl.contains("offgroundstopanim")
+                            && !nl.contains("aerialattack")
+                            && !nl.contains("stopwalkoffedge")))
+            });
+        }
+        // Always replace donor Shaggy movement/gravity notifies whenever UE5 provided moves OR on ANY Marceline
+        // Up/Down/Side Special so our guaranteed Bat flight/dive/lunge physics always drive the move!
+        if !src.combat.moves.is_empty() || is_up_special || is_down_special || is_side_special {
             mtg.notifies.retain(|n| {
                 let nl = n.cls.to_ascii_lowercase();
                 !nl.contains("movecommand") && !nl.contains("launchself") && !nl.contains("setgravity")
@@ -2367,22 +2939,30 @@ fn patch_char_data(
         }
 
         // Wire clean Montage Sections + early-release & dodge-cancelable Charge window!
-        let mut has_charge_wired = false;
-        if has_ue5_charge && is_attack_slot && new_len > 0.28 {
+        let mut charge_release_t: Option<f64> = None;
+        if has_ue5_charge && is_attack_slot && new_len > 0.30 {
             let ue_chg = src.combat.charges.first();
-            let charge_t = ue_chg
-                .map(|c| c.t)
-                .or_else(|| src.sections.iter().find(|s| s.name.to_ascii_lowercase().contains("charge")).map(|s| s.t))
-                .unwrap_or(0.06)
-                .clamp(0.03, (new_len - 0.22).max(0.03));
-            let hit_release = if first_hit_t.is_finite() && first_hit_t > charge_t + 0.08 {
-                (first_hit_t - 0.04).min(new_len - 0.10)
+            let charge_t = if is_air_neutral_atk {
+                0.05
             } else {
-                let dur = ue_chg.map_or(0.32, |c| c.dur).clamp(0.14, 0.75);
-                (charge_t + dur).min(new_len - 0.10)
+                ue_chg
+                    .map(|c| c.t)
+                    .or_else(|| {
+                        src.sections.iter().find(|s| s.name.to_ascii_lowercase().contains("charge")).map(|s| s.t)
+                    })
+                    .unwrap_or(0.06)
+                    .clamp(0.03, (new_len - 0.24).max(0.03))
             };
-            let release_t = hit_release.clamp(charge_t + 0.10, (new_len - 0.08).max(charge_t + 0.10));
-            let charge_dur = (release_t - charge_t).max(0.10);
+            let release_t = if is_air_neutral_atk {
+                0.28_f64.clamp(charge_t + 0.10, (new_len - 0.18).max(charge_t + 0.10))
+            } else if first_hit_t.is_finite() && first_hit_t > charge_t + 0.10 {
+                // Always land strictly BEFORE `first_hit_t` so tapping never skips Hit 1!
+                (first_hit_t - 0.05).clamp(charge_t + 0.08, (new_len - 0.14).max(charge_t + 0.08))
+            } else {
+                let dur = ue_chg.map_or(0.28, |c| c.dur).clamp(0.12, 0.50);
+                (charge_t + dur).clamp(charge_t + 0.08, (new_len - 0.14).max(charge_t + 0.08))
+            };
+            let charge_dur = (release_t - charge_t).max(0.08);
 
             // Guarantee Default -> Charge -> Release (non-looping!) so releasing the button at ANY moment
             // calls `release_charge` -> `jump_to_section("Release")` and swings immediately!
@@ -2393,7 +2973,7 @@ fn patch_char_data(
             ];
 
             let mut cp = DataProps::new();
-            cp.insert("PressedButton".into(), DataValue::Num(if is_special_slot { 1.0 } else { 0.0 }));
+            cp.insert("PressedButton".into(), DataValue::Num(0.0));
             cp.insert("OnlyEndOnNotifyEnd".into(), DataValue::Bool(false));
             cp.insert("MontageSectionOveride".into(), DataValue::Str("Release".into()));
             cp.insert("MaxDamageMultiplier".into(), DataValue::Num(ue_chg.map_or(1.4, |c| c.dmg_mult)));
@@ -2428,10 +3008,25 @@ fn patch_char_data(
                 slot: None,
             });
 
+            // Charge glow VFX while holding charge.
+            if let Some(ref chg_vfx) = vfx.charge {
+                mtg.notifies.push(build_play_vfx_notify(
+                    chg_vfx,
+                    "fml_un_COM",
+                    charge_t,
+                    charge_dur,
+                    [0.0, 0.0, 0.0],
+                    0.95,
+                    true,
+                ));
+            }
+
             // Allow dodge-canceling out of any charge just like original 2023 MultiVersus!
             if let Some(ebg) = if is_air_slot { &air_evade_bg } else { &gnd_evade_bg } {
                 let mut bp = DataProps::new();
                 bp.insert("BranchGroups".into(), DataValue::Arr(vec![DataValue::Str(ebg.clone())]));
+                bp.insert("CanBranchToEvade".into(), DataValue::Bool(true));
+                bp.insert("Immediate".into(), DataValue::Bool(true));
                 mtg.notifies.push(Notify {
                     cls: "AnimNotify_BranchWindow_C".into(),
                     inst: None,
@@ -2445,100 +3040,248 @@ fn patch_char_data(
                     slot: None,
                 });
             }
-            has_charge_wired = true;
+            charge_release_t = Some(release_t);
         } else {
             // Non-charge move: never keep a donor self-looping Charge section (like Shaggy_Charge_Montage)!
             mtg.sections = vec![Section { name: "Default".into(), next: None, t: 0.0 }];
         }
+        let has_charge_wired = charge_release_t.is_some();
 
-        // 1. Emit real UE5 Hitframes (real Damage, BaseKB, KBScaling, KBAngle, Hitpause, Hitstun, Vacuum, Marceline tags).
+        // Helper for cleanly-timed custom Special hitframes (Command Grab, Elbow Drop Dive+Slam, Bat Flaps, Stance Swap).
+        let make_custom_hit = |t: f64,
+                               dur: f64,
+                               dmg: f64,
+                               bkb: f64,
+                               kbs: f64,
+                               dir: (f64, f64),
+                               hp_frames: i32,
+                               hitstun_mult: f64,
+                               tags: &[&str],
+                               vac: Option<Ue5Vacuum>,
+                               hit_vfx: Option<&str>|
+         -> Notify {
+            let mut p = DataProps::new();
+            p.insert("Damage".into(), DataValue::Num(dmg));
+            p.insert("BaseKnockBack".into(), DataValue::Num(bkb));
+            p.insert("KnockBackScaling".into(), DataValue::Num(kbs));
+            let mut dp = DataProps::new();
+            dp.insert("X".into(), DataValue::Num(dir.0));
+            dp.insert("Y".into(), DataValue::Num(dir.1));
+            p.insert("KnockBackDirection".into(), DataValue::Obj(dp));
+            p.insert("HitReaction".into(), DataValue::Num(if bkb >= 1400.0 { 2.0 } else { 1.0 }));
+            p.insert("HitPauseTime".into(), DataValue::Num(f64::from(hp_frames) / 60.0));
+            p.insert("HitStunMult".into(), DataValue::Num(hitstun_mult));
+            p.insert("KBI_Multiplier".into(), DataValue::Num(1.0));
+            p.insert("HitEachActorOnlyOnce".into(), DataValue::Bool(true));
+            p.insert("ApplyHitPauseToDamageDealer".into(), DataValue::Bool(true));
+            p.insert("PlayOnHitEffects".into(), DataValue::Bool(true));
+            if let Some(hv) = hit_vfx {
+                p.insert("OnHitEffectOverride".into(), DataValue::Str(hv.to_owned()));
+            }
+            p.insert("HitBoxTags".into(), DataValue::Arr(tags.iter().map(|t| DataValue::Str((*t).into())).collect()));
+            if let Some(vac) = vac {
+                p.insert("VacuumKnockback".into(), DataValue::Bool(true));
+                let mut vp = DataProps::new();
+                vp.insert("UseVacuumKnockBack".into(), DataValue::Bool(true));
+                vp.insert("VacuumStrengthAlpha".into(), DataValue::Num(vac.strength));
+                vp.insert("VacuumTowardsInstigatingFighter".into(), DataValue::Bool(true));
+                vp.insert("VacuumTargetSocket".into(), DataValue::Str(vac.socket));
+                let mut voff = DataProps::new();
+                voff.insert("X".into(), DataValue::Num(vac.offset.0));
+                voff.insert("Y".into(), DataValue::Num(vac.offset.1));
+                vp.insert("VacuumSocketOffset".into(), DataValue::Obj(voff));
+                vp.insert("VacuumDuration".into(), DataValue::Num(vac.duration));
+                p.insert("VacuumInfo".into(), DataValue::Obj(vp));
+            }
+            Notify {
+                cls: "AnimNotify_Hitframe_C".into(),
+                inst: None,
+                t: t.clamp(0.0, (new_len - 0.04).max(0.0)),
+                dur: dur.clamp(0.04, (new_len - t.clamp(0.0, (new_len - 0.04).max(0.0))).max(0.04)),
+                state: true,
+                tick: NotifyTick::Queued,
+                track: 1,
+                p,
+                seq: None,
+                slot: None,
+            }
+        };
+
+        // 1. Emit Hitframes!
         let mut unused_shapes = Vec::new();
         let mut hit_count = 0usize;
         let mut first_hit_summary = String::new();
+        let mut actual_first_hit = f64::INFINITY;
+        let mut actual_last_hit_end = 0.0_f64;
+        let mut hit0_end = f64::INFINITY;
+        let mut hit1_start: Option<f64> = None;
+
+        let mut push_hit = |notifies: &mut Vec<Notify>, n: Notify, col_cnt: usize| {
+            if hit_count == 0 {
+                actual_first_hit = n.t;
+                hit0_end = n.t + n.dur;
+                let d = n.p.get("Damage").and_then(DataValue::as_f64).unwrap_or(0.0);
+                let b = n.p.get("BaseKnockBack").and_then(DataValue::as_f64).unwrap_or(0.0);
+                let s = n.p.get("KnockBackScaling").and_then(DataValue::as_f64).unwrap_or(0.0);
+                let dx =
+                    n.p.get("KnockBackDirection")
+                        .and_then(DataValue::as_obj)
+                        .and_then(|o| o.get("X"))
+                        .and_then(DataValue::as_f64)
+                        .unwrap_or(0.0);
+                let dy =
+                    n.p.get("KnockBackDirection")
+                        .and_then(DataValue::as_obj)
+                        .and_then(|o| o.get("Y"))
+                        .and_then(DataValue::as_f64)
+                        .unwrap_or(0.0);
+                first_hit_summary = format!(" dmg={d:.1} kb={b:.0}/{s:.1} dir=({dx:.2},{dy:.2}) col={col_cnt}");
+            } else if hit_count == 1 {
+                hit1_start = Some(n.t);
+            }
+            actual_last_hit_end = actual_last_hit_end.max(n.t + n.dur);
+            notifies.push(n);
+            hit_count += 1;
+        };
+
         if is_attack_slot {
-            if !src.combat.hitboxes.is_empty() {
+            if is_side_special && is_air_slot {
+                // "Grab and Slap" Command Grab: Catch + strong claw pull -> heavy Bat Slap finisher!
+                let grab_hit = make_custom_hit(
+                    0.14,
+                    0.26,
+                    3.0,
+                    140.0,
+                    0.2,
+                    (0.95, 0.25),
+                    4,
+                    1.90,
+                    &["FrontSweepHitBox", "WideSpinHitBox"],
+                    Some(Ue5Vacuum {
+                        socket: "VacuumFront".into(),
+                        offset: (0.0, 0.0),
+                        duration: 0.24,
+                        strength: 0.96,
+                    }),
+                    vfx.hit_normal.as_deref(),
+                );
+                let slap_hit = make_custom_hit(
+                    0.46,
+                    0.18,
+                    8.5,
+                    1650.0,
+                    16.5,
+                    (0.92, 0.39),
+                    9,
+                    1.15,
+                    &["FrontSweepHitBox", "WideSpinHitBox"],
+                    None,
+                    vfx.hit_big.as_deref(),
+                );
+                push_hit(&mut mtg.notifies, grab_hit, 2);
+                push_hit(&mut mtg.notifies, slap_hit, 2);
+            } else if is_down_special {
+                // "Flying Elbow Drop": Dive spike hitbox + Ground Slam shockwave!
+                let (dive_t, dive_dur, slam_t) = if is_air_slot { (0.22, 0.36, 0.58) } else { (0.34, 0.30, 0.64) };
+                let dive_hit = make_custom_hit(
+                    dive_t,
+                    dive_dur,
+                    7.0,
+                    1350.0,
+                    13.5,
+                    (0.25, -0.97),
+                    7,
+                    1.10,
+                    &["DownSweepHitBox", "BodyHitBox"],
+                    None,
+                    vfx.hit_normal.as_deref(),
+                );
+                let slam_hit = make_custom_hit(
+                    slam_t,
+                    0.16,
+                    9.0,
+                    1550.0,
+                    15.5,
+                    (0.45, 0.89),
+                    9,
+                    1.10,
+                    &["WideSpinHitBox", "DownSweepHitBox"],
+                    None,
+                    vfx.hit_big.as_deref(),
+                );
+                push_hit(&mut mtg.notifies, dive_hit, 2);
+                push_hit(&mut mtg.notifies, slam_hit, 2);
+            } else if is_side_special && !is_air_slot {
+                // "Dark Wind": Bat flap slash + forward Tornado projectile (spawned below at t=0.26).
+                let flap = make_custom_hit(
+                    0.16,
+                    0.30,
+                    7.0,
+                    1300.0,
+                    13.0,
+                    (0.88, 0.47),
+                    7,
+                    1.05,
+                    &["WideSpinHitBox", "FrontSweepHitBox"],
+                    None,
+                    vfx.hit_big.as_deref(),
+                );
+                push_hit(&mut mtg.notifies, flap, 2);
+            } else if is_up_special {
+                // "To the Skies": Rising Bat wing flap hitbox.
+                let rise = make_custom_hit(
+                    0.08,
+                    0.36,
+                    7.5,
+                    1400.0,
+                    14.5,
+                    (0.22, 0.97),
+                    7,
+                    1.05,
+                    &["UpSweepHitBox", "WideSpinHitBox"],
+                    None,
+                    vfx.hit_big.as_deref(),
+                );
+                push_hit(&mut mtg.notifies, rise, 2);
+            } else if is_gnd_neutral_special {
+                // "Stance Swap": Grounded purple Axe Bass burst!
+                let burst = make_custom_hit(
+                    0.18,
+                    0.26,
+                    7.5,
+                    1350.0,
+                    13.5,
+                    (0.82, 0.57),
+                    7,
+                    1.10,
+                    &["GuitarHitBox", "WideSpinHitBox", "FrontSweepHitBox"],
+                    None,
+                    vfx.hit_big.as_deref(),
+                );
+                push_hit(&mut mtg.notifies, burst, 3);
+            } else if !src.combat.hitboxes.is_empty() {
+                let ue5_n = src.combat.hitboxes.len();
                 for (hi, hb) in src.combat.hitboxes.iter().enumerate() {
-                    let mut n =
-                        build_hitframe_notify(&src.asset_name, hi, hb, uses_guitar, slot_hint, &mut unused_shapes);
+                    let mut hint = base_slot_hint;
+                    // Multi-hit ground normals (Ground Neutral Stake Spin, Ground Down Chop Chop): non-final hits link!
+                    hint.is_multi_hit_linker =
+                        !is_air_slot && !is_special_slot && (is_gnd_neutral_atk || is_gnd_down_atk) && (hi + 1 < ue5_n);
+                    let mut n = build_hitframe_notify(&src.asset_name, hi, hb, uses_guitar, hint, &mut unused_shapes);
                     n.t = n.t.clamp(0.0, (new_len - 0.04).max(0.0));
                     n.dur = n.dur.clamp(0.04, (new_len - n.t).max(0.04));
-                    if hi == 0 {
-                        let d = n.p.get("Damage").and_then(DataValue::as_f64).unwrap_or(0.0);
-                        let b = n.p.get("BaseKnockBack").and_then(DataValue::as_f64).unwrap_or(0.0);
-                        let s = n.p.get("KnockBackScaling").and_then(DataValue::as_f64).unwrap_or(0.0);
-                        let dx =
-                            n.p.get("KnockBackDirection")
-                                .and_then(DataValue::as_obj)
-                                .and_then(|o| o.get("X"))
-                                .and_then(DataValue::as_f64)
-                                .unwrap_or(0.0);
-                        let dy =
-                            n.p.get("KnockBackDirection")
-                                .and_then(DataValue::as_obj)
-                                .and_then(|o| o.get("Y"))
-                                .and_then(DataValue::as_f64)
-                                .unwrap_or(0.0);
-                        first_hit_summary =
-                            format!(" dmg={d:.1} kb={b:.0}/{s:.1} dir=({dx:.2},{dy:.2}) col={}", hb.colliders.len());
-                    }
-                    mtg.notifies.push(n);
-                    hit_count += 1;
+                    push_hit(&mut mtg.notifies, n, hb.colliders.len());
                 }
             } else {
-                let t0 = if is_down_special { if is_air_slot { 0.24 } else { 0.36 } } else { new_len * 0.20 }
-                    .min((new_len - 0.06).max(0.0));
-                let dur = if is_down_special { (new_len - t0 - 0.06).max(0.18) } else { new_len * 0.28 }
-                    .clamp(0.08, (new_len - t0).max(0.06));
-                mtg.notifies.push(build_default_hitframe_notify(&src.asset_name, t0, dur, uses_guitar, slot_hint));
-                hit_count += 1;
+                let t0 = (new_len * 0.20).min((new_len - 0.06).max(0.0));
+                let dur = (new_len * 0.28).clamp(0.08, (new_len - t0).max(0.06));
+                let n = build_default_hitframe_notify(&src.asset_name, t0, dur, uses_guitar, base_slot_hint);
+                push_hit(&mut mtg.notifies, n, 0);
             }
         }
 
-        // 2. Emit real UE5 MoveCommands / Launch / Gravity notifies + guarantee authentic Up/Down/Side Special motion!
+        // 2. Emit Movement Physics! On Marceline's Up/Down/Side Specials, ALWAYS emit our guaranteed Bat launch/dive/
+        //    glide notifies instead of crushed multi-section UE5 notifies!
         let mut move_count = 0usize;
-        let mut has_strong_up_launch = false;
-        let mut has_strong_down_dive = false;
-        let mut has_strong_fwd_dash = false;
-        for mv in &src.combat.moves {
-            if is_down_special
-                && mv.kind == crate::relaunch::ue5_combat::Ue5MoveKind::Gravity
-                && mv.gravity < 0.1
-                && mv.dur > 0.25
-            {
-                // Skip overly long UE5 zero-gravity stall on Down Special so Marceline never freezes midair!
-                continue;
-            }
-            match mv.kind {
-                crate::relaunch::ue5_combat::Ue5MoveKind::Launch => {
-                    if mv.vec_xy.1 >= 800.0 {
-                        has_strong_up_launch = true;
-                    }
-                    if mv.vec_xy.1 <= -900.0 {
-                        has_strong_down_dive = true;
-                    }
-                    if mv.vec_xy.0.abs() >= 600.0 {
-                        has_strong_fwd_dash = true;
-                    }
-                }
-                crate::relaunch::ue5_combat::Ue5MoveKind::DistanceOverTime => {
-                    if mv.vec_xy.1 >= 240.0 {
-                        has_strong_up_launch = true;
-                    }
-                    if mv.vec_xy.1 <= -260.0 {
-                        has_strong_down_dive = true;
-                    }
-                    if mv.vec_xy.0.abs() >= 150.0 {
-                        has_strong_fwd_dash = true;
-                    }
-                }
-                _ => {}
-            }
-            let mut n = build_move_notify(mv);
-            n.t = n.t.clamp(0.0, (new_len - 0.03).max(0.0));
-            n.dur = n.dur.clamp(0.03, (new_len - n.t).max(0.03));
-            mtg.notifies.push(n);
-            move_count += 1;
-        }
         let make_launch_notify = |t: f64, dur: f64, vy_fwd: f64, vz_up: f64, charge_mult: f64| -> Notify {
             let mut v = DataProps::new();
             v.insert("X".into(), DataValue::Num(0.0));
@@ -2603,55 +3346,64 @@ fn patch_char_data(
             }
         };
 
-        if is_up_special && !has_strong_up_launch {
-            // "To the Skies": Bat flap that launches Marceline high upward (hold to go higher!).
-            let t_launch =
-                if first_hit_t.is_finite() { first_hit_t - 0.03 } else { 0.10 }.clamp(0.05, (new_len - 0.16).max(0.05));
-            let grav_dur = (new_len - t_launch - 0.05).clamp(0.20, 0.38);
-            mtg.notifies.push(make_launch_notify(t_launch, 0.08, 220.0, 1550.0, 1.35));
-            mtg.notifies.push(make_gravity_notify(t_launch, grav_dur, 0.25));
-            move_count += 2;
-        } else if is_down_special && !has_strong_down_dive {
-            // "Flying Elbow Drop": leap up (on ground) -> brief stall -> fast downward Bat elbow slam!
+        if is_up_special {
+            // "To the Skies": Guaranteed high upward Bat rocket on BOTH ground AND air!
+            mtg.notifies.push(make_gravity_notify(0.04, 0.50, 0.18));
+            mtg.notifies.push(make_launch_notify(0.05, 0.06, 180.0, 1620.0, 1.0));
+            mtg.notifies.push(make_move_cmd_notify(0.09, 0.32, 110.0, 460.0, false));
+            move_count += 3;
+        } else if is_down_special {
+            // "Flying Elbow Drop": Guaranteed Leap/Stall -> Fast Crash Dive!
             if is_air_slot {
-                let t_stall = 0.03_f64.min((new_len - 0.28).max(0.0));
-                let t_dive = (t_stall + 0.18).min((new_len - 0.22).max(0.10));
-                let dive_dur = (new_len - t_dive - 0.06).clamp(0.18, 0.50);
-                mtg.notifies.push(make_gravity_notify(t_stall, 0.18, 0.15));
-                mtg.notifies.push(make_launch_notify(t_dive, 0.06, 260.0, -1950.0, 1.0));
-                mtg.notifies.push(make_move_cmd_notify(t_dive + 0.02, dive_dur, 120.0, -760.0, true));
+                mtg.notifies.push(make_gravity_notify(0.03, 0.18, 0.12));
+                mtg.notifies.push(make_launch_notify(0.21, 0.05, 240.0, -2250.0, 1.0));
+                mtg.notifies.push(make_move_cmd_notify(0.23, 0.36, 130.0, -880.0, true));
                 move_count += 3;
             } else {
-                let t_leap = 0.07_f64.min((new_len - 0.45).max(0.03));
-                let t_stall = (t_leap + 0.16).min((new_len - 0.34).max(0.12));
-                let t_dive = (t_stall + 0.13).min((new_len - 0.24).max(0.20));
-                let dive_dur = (new_len - t_dive - 0.06).clamp(0.18, 0.45);
-                mtg.notifies.push(make_launch_notify(t_leap, 0.06, 180.0, 1050.0, 1.0));
-                mtg.notifies.push(make_gravity_notify(t_stall, 0.14, 0.15));
-                mtg.notifies.push(make_launch_notify(t_dive, 0.06, 280.0, -1850.0, 1.0));
-                mtg.notifies.push(make_move_cmd_notify(t_dive + 0.02, dive_dur, 140.0, -680.0, true));
-                move_count += 4;
+                mtg.notifies.push(make_launch_notify(0.05, 0.05, 160.0, 1220.0, 1.0));
+                mtg.notifies.push(make_move_cmd_notify(0.06, 0.20, 70.0, 240.0, false));
+                mtg.notifies.push(make_gravity_notify(0.24, 0.12, 0.12));
+                mtg.notifies.push(make_launch_notify(0.34, 0.05, 260.0, -2150.0, 1.0));
+                mtg.notifies.push(make_move_cmd_notify(0.36, 0.32, 140.0, -800.0, true));
+                move_count += 5;
             }
-        } else if is_side_special && !is_air_slot && !has_strong_fwd_dash {
-            // "Dark Wind": forward Bat glide dash.
-            let t0 = 0.12_f64.min((new_len - 0.20).max(0.04));
-            let dur = (new_len * 0.42).clamp(0.18, (new_len - t0 - 0.04).max(0.10));
-            mtg.notifies.push(make_move_cmd_notify(t0, dur, 320.0, 0.0, true));
-            move_count += 1;
+        } else if is_side_special && !is_air_slot {
+            // "Dark Wind": Forward Bat dash glide!
+            mtg.notifies.push(make_launch_notify(0.12, 0.06, 620.0, 80.0, 1.0));
+            mtg.notifies.push(make_move_cmd_notify(0.14, 0.38, 380.0, 0.0, true));
+            move_count += 2;
+        } else if is_side_special && is_air_slot {
+            // "Grab and Slap": Midair forward Bat lunge!
+            mtg.notifies.push(make_gravity_notify(0.04, 0.42, 0.16));
+            mtg.notifies.push(make_launch_notify(0.06, 0.05, 520.0, 120.0, 1.0));
+            mtg.notifies.push(make_move_cmd_notify(0.08, 0.34, 380.0, 20.0, true));
+            move_count += 3;
+        } else {
+            for mv in &src.combat.moves {
+                let mut n = build_move_notify(mv);
+                n.t = n.t.clamp(0.0, (new_len - 0.03).max(0.0));
+                n.dur = n.dur.clamp(0.03, (new_len - n.t).max(0.03));
+                mtg.notifies.push(n);
+                move_count += 1;
+            }
         }
 
-        // 3. Re-align AnimNotify_BranchWindow_C to crisp 2023 Open Beta combo & dodge/jump cancel windows!
+        // 3. Re-align AnimNotify_BranchWindow_C to crisp 2023 Open Beta combo, jump-cancel, hit-cancel & recovery!
+        let f_hit = if actual_first_hit.is_finite() { actual_first_hit } else { (new_len * 0.20).min(0.25) };
+        let l_hit = if actual_last_hit_end > 0.05 { actual_last_hit_end } else { (new_len * 0.50).min(0.65) };
         if is_attack_slot {
-            let f_hit = if first_hit_t.is_finite() { first_hit_t } else { (new_len * 0.20).min(0.25) };
-            let l_hit = if last_active_end > 0.05 { last_active_end } else { (new_len * 0.45).min(0.65) };
-            let ue5_cancel = src
-                .combat
-                .branches
-                .iter()
-                .filter(|b| b.t >= f_hit + 0.02 && b.t < new_len - 0.04)
-                .map(|b| b.t)
-                .fold(f64::INFINITY, f64::min);
-            let ue5_cancel = ue5_cancel.is_finite().then_some(ue5_cancel);
+            let ue5_cancel = if stitched_special {
+                None
+            } else {
+                let c = src
+                    .combat
+                    .branches
+                    .iter()
+                    .filter(|b| b.t >= f_hit + 0.02 && b.t < new_len - 0.04)
+                    .map(|b| b.t)
+                    .fold(f64::INFINITY, f64::min);
+                c.is_finite().then_some(c)
+            };
 
             let mut has_recovery_cancel = false;
             for n in &mut mtg.notifies {
@@ -2665,8 +3417,11 @@ fn patch_char_data(
                 let is_combo = n.p.get("Branches").and_then(DataValue::as_arr).is_some_and(|a| !a.is_empty());
                 let has_groups = n.p.get("BranchGroups").and_then(DataValue::as_arr).is_some_and(|a| !a.is_empty());
                 if is_combo {
-                    // For Jab 1 -> Jab 2 -> Jab 3, open the combo chain window right as hit 1 connects!
+                    // For Jab 1 -> Jab 2 -> Jab 3: open combo chain immediately at Hit 1 and strip stale donor
+                    // conditions so Forward Attack always chains smoothly!
                     let t0 = if is_jab_step {
+                        n.p.shift_remove("BranchWindowConditions");
+                        n.p.insert("Immediate".into(), DataValue::Bool(true));
                         (f_hit + 0.02).clamp(0.05, (new_len - 0.06).max(0.05))
                     } else {
                         ue5_cancel.unwrap_or((l_hit - 0.03).max(f_hit + 0.04)).clamp(0.06, (new_len - 0.06).max(0.06))
@@ -2675,15 +3430,69 @@ fn patch_char_data(
                     n.dur = (new_len - t0).max(0.05);
                 } else if has_groups {
                     has_recovery_cancel = true;
-                    let t0 = ue5_cancel.unwrap_or(l_hit + 0.08).clamp(0.10, (new_len - 0.06).max(0.10));
+                    let t0 = ue5_cancel.unwrap_or(l_hit + 0.05).clamp(0.08, (new_len - 0.06).max(0.08));
                     n.t = t0;
                     n.dur = (new_len - t0).max(0.05);
+                    n.p.insert("CanBranchToJump".into(), DataValue::Bool(true));
+                    n.p.insert("CanBranchToEvade".into(), DataValue::Bool(true));
+                    n.p.insert("Immediate".into(), DataValue::Bool(true));
                 }
             }
+            // Ground Down Attack ("Chop, Chop!"): jump- & dodge-cancelable right after Hit 1!
+            if is_gnd_down_atk {
+                let jc_t = if hit0_end.is_finite() { hit0_end } else { 0.22 }.clamp(0.08, (new_len - 0.06).max(0.08));
+                let mut jp = DataProps::new();
+                jp.insert("CanBranchToJump".into(), DataValue::Bool(true));
+                jp.insert("CanBranchToEvade".into(), DataValue::Bool(true));
+                jp.insert("Immediate".into(), DataValue::Bool(true));
+                mtg.notifies.push(Notify {
+                    cls: "AnimNotify_BranchWindow_C".into(),
+                    inst: None,
+                    t: jc_t,
+                    dur: (new_len - jc_t).max(0.06),
+                    state: true,
+                    tick: NotifyTick::Queued,
+                    track: 4,
+                    p: jp,
+                    seq: None,
+                    slot: None,
+                });
+            }
+            // Air Neutral Special ("Rock Out!"): cancelable on hit into Jump / Air Dodge / Aerials via
+            // CurrentAttackHitCondition_C (checks `montage_hit` directly on the first press!).
+            if is_air_neutral_special {
+                let hc_t = (f_hit + 0.03).clamp(0.08, (new_len - 0.06).max(0.08));
+                let mut hp = DataProps::new();
+                hp.insert(
+                    "BranchWindowConditions".into(),
+                    DataValue::Arr(vec![DataValue::Str("CurrentAttackHitCondition_C".into())]),
+                );
+                hp.insert("CanBranchToJump".into(), DataValue::Bool(true));
+                hp.insert("CanBranchToEvade".into(), DataValue::Bool(true));
+                hp.insert("Immediate".into(), DataValue::Bool(true));
+                if let Some(bg) = default_branch_group.as_ref().or(air_evade_bg.as_ref()) {
+                    hp.insert("BranchGroups".into(), DataValue::Arr(vec![DataValue::Str(bg.clone())]));
+                }
+                mtg.notifies.push(Notify {
+                    cls: "AnimNotify_BranchWindow_C".into(),
+                    inst: None,
+                    t: hc_t,
+                    dur: (new_len - hc_t).max(0.06),
+                    state: true,
+                    tick: NotifyTick::Queued,
+                    track: 4,
+                    p: hp,
+                    seq: None,
+                    slot: None,
+                });
+            }
             if !has_recovery_cancel && let Some(ref bg) = default_branch_group {
-                let t0 = ue5_cancel.unwrap_or(l_hit + 0.12).clamp(0.14, (new_len - 0.06).max(0.14));
+                let t0 = ue5_cancel.unwrap_or(l_hit + 0.06).clamp(0.10, (new_len - 0.06).max(0.10));
                 let mut bp = DataProps::new();
                 bp.insert("BranchGroups".into(), DataValue::Arr(vec![DataValue::Str(bg.clone())]));
+                bp.insert("CanBranchToJump".into(), DataValue::Bool(true));
+                bp.insert("CanBranchToEvade".into(), DataValue::Bool(true));
+                bp.insert("Immediate".into(), DataValue::Bool(true));
                 mtg.notifies.push(Notify {
                     cls: "AnimNotify_BranchWindow_C".into(),
                     inst: None,
@@ -2731,32 +3540,32 @@ fn patch_char_data(
         }
 
         // 5. Wire exact curve-driven separate-skeleton layers (Bat/Demon, Wings, Held Stake 1, Held Stake 2)!
-        // Every spawned mesh uses `LockRoot: true` and `AnimStartTime: t0` so its 440-bone pose stays in lockstep.
+        // Split any non-looping layer across `charge_release_t` so jumping to Release keeps held stakes 100% locked!
         let fallback_demon = is_special_slot
+            && !is_gnd_neutral_special
+            && !is_air_neutral_special
             && !uses_guitar
             && (is_up_special
                 || is_down_special
                 || is_side_special
                 || src_low.contains("_b_")
                 || src_low.contains("demon"));
-        let effective_demon_spans: Vec<(f64, f64)> = if !d_spans.is_empty() {
+        let effective_demon_spans: Vec<(f64, f64)> = if !d_spans.is_empty() && !is_gnd_neutral_special {
             d_spans
         } else if fallback_demon {
-            let active_end =
-                if last_active_end > 0.1 { (last_active_end + 0.14).min(new_len - 0.04) } else { new_len - 0.06 };
-            vec![(0.0, active_end.clamp(0.20, new_len.max(0.05)))]
+            vec![(0.0, (new_len - 0.06).clamp(0.20, new_len.max(0.05)))]
         } else {
             Vec::new()
         };
-        let emit_spawned_layer = |notifies: &mut Vec<Notify>,
-                                  mesh_short: &str,
-                                  anim_name: &str,
-                                  loop_anim: bool,
-                                  hide_owner: bool,
-                                  t_start: f64,
-                                  dur_raw: f64| {
-            let t0 = if t_start < 0.05 { 0.0 } else { t_start.clamp(0.0, (new_len - 0.04).max(0.0)) };
-            let dur = dur_raw.clamp(0.05, (new_len - t0).max(0.05));
+        let emit_spawned_layer_raw = |notifies: &mut Vec<Notify>,
+                                      mesh_short: &str,
+                                      anim_name: &str,
+                                      loop_anim: bool,
+                                      hide_owner: bool,
+                                      t_start: f64,
+                                      dur_raw: f64| {
+            let t0 = if t_start < 0.03 { 0.0 } else { t_start.clamp(0.0, (new_len - 0.04).max(0.0)) };
+            let dur = dur_raw.clamp(0.04, (new_len - t0).max(0.04));
             let mut bp = DataProps::new();
             bp.insert("Mesh".into(), DataValue::Str(mesh_short.to_owned()));
             bp.insert("Animation".into(), DataValue::Str(anim_name.to_owned()));
@@ -2778,6 +3587,27 @@ fn patch_char_data(
                 slot: None,
             });
         };
+        let emit_spawned_layer = |notifies: &mut Vec<Notify>,
+                                  mesh_short: &str,
+                                  anim_name: &str,
+                                  loop_anim: bool,
+                                  hide_owner: bool,
+                                  t_start: f64,
+                                  dur_raw: f64| {
+            let t0 = if t_start < 0.03 { 0.0 } else { t_start.clamp(0.0, (new_len - 0.04).max(0.0)) };
+            let end = (t0 + dur_raw).min(new_len);
+            if !loop_anim
+                && let Some(rt) = charge_release_t
+                && rt > t0 + 0.04
+                && rt < end - 0.04
+            {
+                emit_spawned_layer_raw(notifies, mesh_short, anim_name, false, hide_owner, t0, rt - t0);
+                emit_spawned_layer_raw(notifies, mesh_short, anim_name, false, hide_owner, rt, end - rt);
+            } else {
+                emit_spawned_layer_raw(notifies, mesh_short, anim_name, loop_anim, hide_owner, t0, end - t0);
+            }
+        };
+
         let mut demon_spawned = false;
         if !effective_demon_spans.is_empty()
             && let Some(ref bmesh) = bat_mesh_short
@@ -2791,7 +3621,7 @@ fn patch_char_data(
             demon_spawned = true;
         }
         let effective_wings_spans: Vec<(f64, f64)> =
-            if !w_spans.is_empty() { w_spans } else { effective_demon_spans.clone() };
+            if !w_spans.is_empty() && !is_gnd_neutral_special { w_spans } else { effective_demon_spans.clone() };
         if !effective_wings_spans.is_empty()
             && let Some(ref wmesh) = wings_mesh_short
         {
@@ -2805,67 +3635,121 @@ fn patch_char_data(
                 emit_spawned_layer(&mut mtg.notifies, wmesh, wanim, loop_w, overlaps_demon, ws, wdur);
             }
         }
+        let stake_fire_t = charge_release_t.map_or(0.16, |r| r + 0.04).min((new_len - 0.08).max(0.10));
         if !s1_spans.is_empty()
             && let Some(ref st1) = stake1_mesh_short
         {
             for &(ss, sdur) in &s1_spans {
-                emit_spawned_layer(&mut mtg.notifies, st1, mname.as_str(), false, false, ss, sdur);
+                let dur = if is_air_neutral_atk { (stake_fire_t - ss).max(0.06) } else { sdur };
+                emit_spawned_layer(&mut mtg.notifies, st1, mname.as_str(), false, false, ss, dur);
             }
         }
         if !s2_spans.is_empty()
             && let Some(ref st2) = stake2_mesh_short
         {
             for &(ss, sdur) in &s2_spans {
-                emit_spawned_layer(&mut mtg.notifies, st2, mname.as_str(), false, false, ss, sdur);
+                let dur = if is_air_neutral_atk { (stake_fire_t - ss).max(0.06) } else { sdur };
+                emit_spawned_layer(&mut mtg.notifies, st2, mname.as_str(), false, false, ss, dur);
             }
         }
 
         // 6. Wire exact official projectile spawns:
-        //    - Air Neutral Attack ("Stake Throw"): throw 1-3 horizontal wooden stakes (`CustomProjectileA_C`).
-        //    - Ground Side Special ("Dark Wind"): launch 1 forward wave/projectile (`CustomProjectileB_C`).
-        //    - Up Special ("To the Skies") & Down Special ("Flying Elbow Drop"): ZERO projectiles!
+        //    - Air Neutral Attack ("Stake Throw"): stick-aimable (-50°..+50°) PCA-aligned Stake (`CustomProjectileA_C`).
+        //    - Ground Side Special ("Dark Wind"): forward swirling Tornado (`CustomProjectileB_C`) at t=0.26s.
         let mut spawn_count = 0usize;
         if is_air_neutral_atk {
-            if !src.combat.spawns.is_empty() {
-                let dirs = [(1.0, 0.0), (0.985, 0.17), (0.985, -0.17)];
-                for (si, sp) in src.combat.spawns.iter().take(3).enumerate() {
-                    let t0 = sp.t.clamp(0.06, (new_len - 0.06).max(0.06));
-                    let same_t = si > 0 && (sp.t - src.combat.spawns[si - 1].t).abs() < 0.03;
-                    let dir = if same_t { dirs[si % dirs.len()] } else { (1.0, 0.0) };
-                    let off = (sp.offset_xy.0.clamp(35.0, 120.0), sp.offset_xy.1.clamp(40.0, 140.0));
-                    mtg.notifies.push(build_spawner_notify("CustomProjectileA_C", t0, off, dir, 1850.0, 2050.0));
-                    spawn_count += 1;
-                }
-            } else {
-                let t0 =
-                    (if first_hit_t.is_finite() { first_hit_t } else { 0.16 }).clamp(0.08, (new_len - 0.06).max(0.08));
-                mtg.notifies.push(build_spawner_notify(
-                    "CustomProjectileA_C",
-                    t0,
-                    (70.0, 95.0),
-                    (1.0, 0.0),
-                    1850.0,
-                    2050.0,
-                ));
-                spawn_count += 1;
+            let aim_end = (stake_fire_t + 0.10).min(new_len);
+            let (sp, act) = build_aimed_spawner_notifies(
+                "CustomProjectileA_C",
+                0.0,
+                stake_fire_t,
+                aim_end,
+                (65.0, 90.0),
+                1950.0,
+                2150.0,
+                -50.0,
+                50.0,
+                540.0,
+            );
+            mtg.notifies.push(sp);
+            mtg.notifies.push(act);
+            spawn_count += 1;
+        } else if is_side_special && !is_air_slot {
+            let t0 = 0.26_f64.clamp(0.08, (new_len - 0.08).max(0.08));
+            mtg.notifies.push(build_spawner_notify(
+                "CustomProjectileB_C",
+                t0,
+                (85.0, 95.0),
+                (1.0, 0.0),
+                1250.0,
+                1450.0,
+            ));
+            spawn_count += 1;
+        }
+
+        // 7. Wire Open Beta VFX (`AnimNotify_PlayVFX_C`) across all specials, slams, shockwaves, and normal swings!
+        let mut vfx_count = 0usize;
+        if demon_spawned {
+            if let Some(ref bs) = vfx.bat_smoke {
+                mtg.notifies.push(build_play_vfx_notify(bs, "None", 0.02, 0.25, [0.0, 0.0, 95.0], 1.15, false));
+                vfx_count += 1;
+            }
+            if let Some(ref tr) = vfx.trail {
+                let tr_dur = (new_len - 0.14).clamp(0.20, 0.65);
+                mtg.notifies.push(build_play_vfx_notify(tr, "fml_un_COM", 0.06, tr_dur, [0.0, 0.0, 0.0], 1.1, true));
+                vfx_count += 1;
+            }
+        }
+        if is_down_special {
+            let slam_t = if is_air_slot { 0.58 } else { 0.64 };
+            if let Some(ref imp) = vfx.impact {
+                mtg.notifies.push(build_play_vfx_notify(imp, "None", slam_t, 0.22, [0.0, 0.0, 15.0], 1.45, false));
+                vfx_count += 1;
+            }
+            if let Some(ref sw) = vfx.shockwave {
+                mtg.notifies.push(build_play_vfx_notify(sw, "None", slam_t, 0.22, [0.0, 0.0, 35.0], 1.35, false));
+                vfx_count += 1;
+            }
+        } else if is_gnd_neutral_special || is_air_neutral_special {
+            if let Some(ref sw) = vfx.shockwave {
+                let loc = if is_gnd_neutral_special { [28.0, 0.0, 95.0] } else { [0.0, 0.0, 95.0] };
+                mtg.notifies.push(build_play_vfx_notify(sw, "None", f_hit, 0.25, loc, 1.40, false));
+                vfx_count += 1;
             }
         } else if is_side_special && !is_air_slot {
-            let t0 = src
-                .combat
-                .spawns
-                .first()
-                .map(|sp| sp.t)
-                .or_else(|| first_hit_t.is_finite().then_some(first_hit_t))
-                .unwrap_or(0.24)
-                .clamp(0.08, (new_len - 0.08).max(0.08));
-            let off = src.combat.spawns.first().map_or((80.0, 95.0), |sp| sp.offset_xy);
-            mtg.notifies.push(build_spawner_notify("CustomProjectileB_C", t0, off, (1.0, 0.0), 1350.0, 1500.0));
-            spawn_count += 1;
+            if let Some(ref sw) = vfx.shockwave {
+                mtg.notifies.push(build_play_vfx_notify(sw, "None", 0.24, 0.22, [65.0, 0.0, 95.0], 1.20, false));
+                vfx_count += 1;
+            }
+        } else if is_side_special && is_air_slot {
+            if let Some(ref sl) = vfx.slash {
+                mtg.notifies.push(build_play_vfx_notify(sl, "None", 0.46, 0.18, [55.0, 0.0, 95.0], 1.30, false));
+                vfx_count += 1;
+            }
+        } else if is_attack_slot && !is_air_neutral_atk {
+            if let Some(ref sl) = vfx.slash {
+                let loc = if dir_low.contains("up") {
+                    [10.0, 0.0, 150.0]
+                } else if dir_low.contains("down") {
+                    [35.0, 0.0, 40.0]
+                } else {
+                    [55.0, 0.0, 95.0]
+                };
+                mtg.notifies.push(build_play_vfx_notify(sl, "None", f_hit, 0.16, loc, 1.05, false));
+                vfx_count += 1;
+            }
+            if is_gnd_down_atk
+                && let Some(h2_t) = hit1_start
+                && let Some(ref imp) = vfx.impact
+            {
+                mtg.notifies.push(build_play_vfx_notify(imp, "None", h2_t, 0.20, [55.0, 0.0, 15.0], 1.05, false));
+                vfx_count += 1;
+            }
         }
 
         if let Some(sl) = slot_info {
             summary.move_bindings.push(format!(
-                "[{}/{}/{}/#{}] {} -> {} (len={:.2}s, hits={hit_count}/ue5={}, moves={move_count}, spawns={spawn_count}{}{}{}{}{})",
+                "[{}/{}/{}/#{}] {} -> {} (len={:.2}s, hits={hit_count}/ue5={}, moves={move_count}, spawns={spawn_count}, vfx={vfx_count}{}{}{}{}{}{})",
                 if sl.is_air { "Air" } else { "Gnd" },
                 sl.button,
                 sl.direction,
@@ -2875,6 +3759,7 @@ fn patch_char_data(
                 new_len,
                 src.combat.hitboxes.len(),
                 first_hit_summary,
+                if stitched_special { ", STITCHED" } else { "" },
                 if has_charge_wired { ", CHARGE" } else { "" },
                 if uses_guitar { ", GUITAR" } else { "" },
                 if demon_spawned { ", DEMON" } else { "" },
@@ -3782,7 +4667,7 @@ mod tests {
     }
 
     #[test]
-    fn special_slot_picker_prefers_full_montage_and_neutral_special() {
+    fn special_slot_picker_prefers_full_montage_and_grounded_stance_swap() {
         let mk = |name: &str| DecodedMontage {
             asset_name: name.into(),
             length: 0.8,
@@ -3802,12 +4687,19 @@ mod tests {
         ];
         let gnd_n_spec =
             MoveSlot { is_air: false, button: "AB_SpecialAttack".into(), direction: "Neutral".into(), combo_step: 1 };
+        let air_n_spec =
+            MoveSlot { is_air: true, button: "AB_SpecialAttack".into(), direction: "Neutral".into(), combo_step: 1 };
         let gnd_d_spec =
             MoveSlot { is_air: false, button: "AB_SpecialAttack".into(), direction: "Down".into(), combo_step: 1 };
         let gnd_u_spec =
             MoveSlot { is_air: false, button: "AB_SpecialAttack".into(), direction: "Up".into(), combo_step: 1 };
         assert_eq!(
             pick_montage_for_slot(&montages, "Shaggy_Ground_Neutral_Special", Some(&gnd_n_spec))
+                .map(|m| m.asset_name.as_str()),
+            Some("C031_Attack_Special_Forward_Intro_Montage"),
+        );
+        assert_eq!(
+            pick_montage_for_slot(&montages, "Shaggy_Air_Neutral_Special", Some(&air_n_spec))
                 .map(|m| m.asset_name.as_str()),
             Some("C031_Air_Neutral_Special_Montage"),
         );
@@ -3824,36 +4716,46 @@ mod tests {
     }
 
     #[test]
-    fn custom_projectile_auto_centers_scales_and_orients_vertical_stake() {
-        // Two vertices at (0, 0, 100) and (0, 0, 136): vertical stake of height 36 cm centered at z=118.
-        let mut pos_bytes = Vec::new();
-        for p in [[0.0f32, 0.0, 100.0], [0.0, 0.0, 136.0]] {
-            for c in p {
-                pos_bytes.extend_from_slice(&c.to_le_bytes());
+    fn custom_projectile_pca_centers_scales_and_points_tip_along_plus_x() {
+        let mk_mesh = |pts: &[[f32; 3]]| -> UeSkeletalMesh {
+            let mut pos_bytes = Vec::with_capacity(pts.len() * 12);
+            for p in pts {
+                for c in p {
+                    pos_bytes.extend_from_slice(&c.to_le_bytes());
+                }
             }
-        }
-        let mesh = UeSkeletalMesh {
-            path: "/Character_C031/C031_Stake1_SkelMesh.C031_Stake1_SkelMesh".into(),
-            lods: vec![mvs_iostore::assets::UeSkelMeshLod {
-                position: mvs_iostore::assets::UePositionBuffer { vertices: 2, data: pos_bytes },
+            UeSkeletalMesh {
+                path: "/Character_C031/C031_Stake1_SkelMesh.C031_Stake1_SkelMesh".into(),
+                lods: vec![mvs_iostore::assets::UeSkelMeshLod {
+                    position: mvs_iostore::assets::UePositionBuffer { vertices: pts.len(), data: pos_bytes },
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
+            }
         };
+
+        // 1. Vertical stake from z=100 to z=136 -> Pitch=-90°, scale=2.0, centroid centered at origin.
+        let vmesh = mk_mesh(&[[0.0, 0.0, 100.0], [0.0, 0.0, 136.0]]);
         let def = build_custom_projectile_def(
-            "C031_Stake1_SkelMesh",
-            Some(&mesh),
+            Some("C031_Stake1_SkelMesh"),
+            Some(&vmesh),
+            Some("PS_Finn_DashTrail"),
+            0.9,
             6.5,
             1200.0,
             12.5,
             (0.92, 0.39),
             40.0,
-            0.06,
+            0.05,
             2.0,
             true,
             72.0,
             true,
+            true,
+            Some("PS_HitImpact_Directional"),
         );
+        assert_eq!(def.p.get("AimDownProjectileMovement").and_then(DataValue::as_bool), Some(true));
+        assert!(def.components.contains_key("ParticleSystem"));
         let sk = def.components.get("SkeletalMesh").and_then(DataValue::as_obj).unwrap();
         let sc = sk.get("RelativeScale3D").and_then(DataValue::as_obj).unwrap();
         assert!((sc.get("X").and_then(DataValue::as_f64).unwrap() - 2.0).abs() < 1e-4);
@@ -3861,5 +4763,149 @@ mod tests {
         assert!((rot.get("Pitch").and_then(DataValue::as_f64).unwrap() - (-90.0)).abs() < 1e-4);
         let loc = sk.get("RelativeLocation").and_then(DataValue::as_obj).unwrap();
         assert!((loc.get("X").and_then(DataValue::as_f64).unwrap() - (-236.0)).abs() < 1e-3);
+
+        // 2. Arbitrary 3D diagonal cone with wide butt at (+10,+10,+10) and pointy tip at (-20,-10,-5):
+        //    PCA + tip detector must orient the pointy tip onto +X and place the centroid at (0,0,0)!
+        let u = [-30.0f64, -20.0, -15.0];
+        let ulen = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+        let dir = [u[0] / ulen, u[1] / ulen, u[2] / ulen];
+        let mut pts = Vec::new();
+        // Wide butt ring (radius 4) around origin = (10,10,10)
+        for &(a, b) in &[(4.0, 0.0), (-4.0, 0.0), (0.0, 4.0), (0.0, -4.0)] {
+            pts.push([10.0 + a as f32, 10.0 + b as f32, 10.0]);
+        }
+        // Narrow mid-shaft
+        for &(a, b) in &[(1.5, 0.0), (-1.5, 0.0)] {
+            pts.push([-5.0 + a as f32, 0.0 + b as f32, 2.5]);
+        }
+        // Single sharp tip vertex
+        pts.push([-20.0, -10.0, -5.0]);
+        let dmesh = mk_mesh(&pts);
+        let AlignedMeshXform { scale: s, rot: (pitch, yaw, _), loc: rel_loc } =
+            mesh_principal_axis_rot(&dmesh, 60.0, true).unwrap();
+        let r = ue_pitch_yaw_rows(pitch, yaw);
+        let dir_rot = [
+            dir[0] * r[0] + dir[1] * r[3] + dir[2] * r[6],
+            dir[0] * r[1] + dir[1] * r[4] + dir[2] * r[7],
+            dir[0] * r[2] + dir[1] * r[5] + dir[2] * r[8],
+        ];
+        // Pointy tip direction maps cleanly onto +X!
+        assert!(dir_rot[0] > 0.96, "expected tip along +X, got {dir_rot:?}");
+        // Transformed centroid lands at (0, 0, 0)!
+        let c = pts
+            .iter()
+            .fold([0.0f64; 3], |acc, p| [acc[0] + f64::from(p[0]), acc[1] + f64::from(p[1]), acc[2] + f64::from(p[2])]);
+        let c = [c[0] / pts.len() as f64, c[1] / pts.len() as f64, c[2] / pts.len() as f64];
+        let c_world = [
+            s * (c[0] * r[0] + c[1] * r[3] + c[2] * r[6]) + rel_loc[0],
+            s * (c[0] * r[1] + c[1] * r[4] + c[2] * r[7]) + rel_loc[1],
+            s * (c[0] * r[2] + c[1] * r[5] + c[2] * r[8]) + rel_loc[2],
+        ];
+        assert!(c_world[0].abs() < 1e-6 && c_world[1].abs() < 1e-6 && c_world[2].abs() < 1e-6);
+
+        // 3. Particle-only Tornado projectile omits SkeletalMesh and includes ParticleSystem.
+        let tornado = build_custom_projectile_def(
+            None,
+            None,
+            Some("PS_BatmanSmoke"),
+            1.65,
+            7.5,
+            1400.0,
+            14.0,
+            (0.88, 0.47),
+            62.0,
+            0.0,
+            2.2,
+            false,
+            85.0,
+            false,
+            false,
+            Some("PS_HitImpact_Big"),
+        );
+        assert!(!tornado.components.contains_key("SkeletalMesh"));
+        let ps = tornado.components.get("ParticleSystem").and_then(DataValue::as_obj).unwrap();
+        assert_eq!(ps.get("Template").and_then(DataValue::as_str), Some("PS_BatmanSmoke"));
+    }
+
+    #[test]
+    fn sanitizes_donor_attack_tables_and_collects_free_special_slots() {
+        let mk_entry = |btn: i32, dir: i32, mtg: &str, conds: &[&str], ability_slot: Option<i32>| AttackEntry {
+            required_button_input: btn,
+            required_direction_input: dir,
+            attack_montage: mtg.into(),
+            ability_slot,
+            display_name: None,
+            conditions: conds.iter().map(|c| Some((*c).into())).collect(),
+            allow_pre_attack_rotation: true,
+        };
+        let mut pawn = DataProps::new();
+        pawn.insert(
+            "AttacksSpecialGround".into(),
+            DataValue::Arr(vec![
+                attack_entry_to_value(&mk_entry(
+                    1,
+                    4,
+                    "Shaggy_RockThrow_Ground_Montage",
+                    &["RockEquippedCondition_C"],
+                    None,
+                )),
+                attack_entry_to_value(&mk_entry(
+                    1,
+                    4,
+                    "Shaggy_Charge_Montage",
+                    &["NotRagedCondition_C", "AllyNotWithinRangeCondition_C"],
+                    Some(0),
+                )),
+                attack_entry_to_value(&mk_entry(1, 1, "Shaggy_Rage_D_Montage", &["RageCondition_C"], None)),
+                attack_entry_to_value(&mk_entry(
+                    1,
+                    1,
+                    "Shaggy_GrabSandwich_Montage",
+                    &["NotRagedCondition_C"],
+                    Some(1),
+                )),
+            ]),
+        );
+        pawn.insert(
+            "AttacksSpecialAir".into(),
+            DataValue::Arr(vec![attack_entry_to_value(&mk_entry(
+                1,
+                1,
+                "Shaggy_Air_Fall_Smash_Montage",
+                &["PlayerInAirCondition_C", "AirSpecialLimitCondition_C", "NotRagedCondition_C"],
+                Some(2),
+            ))]),
+        );
+
+        sanitize_pawn_attack_tables(&mut pawn);
+
+        let gnd: Vec<AttackEntry> =
+            mvs_data::value::from_value(pawn.get("AttacksSpecialGround").unwrap().clone()).unwrap();
+        assert_eq!(gnd.len(), 2);
+        assert_eq!(gnd[0].attack_montage, "Shaggy_Charge_Montage");
+        assert!(gnd[0].conditions.is_empty());
+        assert_eq!(gnd[0].ability_slot, None);
+        assert_eq!(gnd[1].attack_montage, "Shaggy_GrabSandwich_Montage");
+        assert!(gnd[1].conditions.is_empty());
+        assert_eq!(gnd[1].ability_slot, None);
+
+        let air: Vec<AttackEntry> =
+            mvs_data::value::from_value(pawn.get("AttacksSpecialAir").unwrap().clone()).unwrap();
+        assert_eq!(air.len(), 1);
+        assert_eq!(air[0].attack_montage, "Shaggy_Air_Fall_Smash_Montage");
+        assert_eq!(
+            air[0].conditions,
+            vec![Some("PlayerInAirCondition_C".into()), Some("AirSpecialLimitCondition_C".into())]
+        );
+        assert_eq!(air[0].ability_slot, None);
+
+        let mut slots = IndexMap::new();
+        collect_pawn_attack_slots(&pawn, &mut slots);
+        let n_spec = slots.get("Shaggy_Charge_Montage").unwrap();
+        assert!(!n_spec.is_air && n_spec.button == "SpecialAttack" && n_spec.direction == "Neutral");
+        let d_spec = slots.get("Shaggy_GrabSandwich_Montage").unwrap();
+        assert!(!d_spec.is_air && d_spec.button == "SpecialAttack" && d_spec.direction == "Down");
+        let ad_spec = slots.get("Shaggy_Air_Fall_Smash_Montage").unwrap();
+        assert!(ad_spec.is_air && ad_spec.button == "SpecialAttack" && ad_spec.direction == "Down");
     }
 }
