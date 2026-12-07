@@ -26,6 +26,7 @@ pub mod fighter;
 pub mod sound;
 pub mod stage;
 pub mod tables;
+pub mod tune;
 pub mod tutorial;
 pub mod value;
 
@@ -218,7 +219,8 @@ impl GameData {
             if !pack.has(&p) {
                 return Err(DataError::NoChar(k));
             }
-            chars.insert(k, shared::<CharData>(store, &p)?);
+            let cd = char_data(store, &k)?;
+            chars.insert(k, cd);
         }
         let sp = path::stage(stage);
         if !pack.has(&sp) {
@@ -294,13 +296,39 @@ pub fn index(store: &mvs_store::Store) -> Result<Arc<Index>, DataError> {
     shared(store, path::INDEX)
 }
 
-/// A character key's data, the store's one copy ([`shared`]).
-pub fn char_data(store: &mvs_store::Store, key: &str) -> Result<Arc<CharData>, DataError> {
+/// A character key's untuned store data, cached once per store ([`shared`]).
+pub fn raw_char_data(store: &mvs_store::Store, key: &str) -> Result<Arc<CharData>, DataError> {
     let p = path::char(key);
     if !store.kind(KIND)?.has(&p) {
         return Err(DataError::NoChar(key.to_owned()));
     }
     shared(store, &p)
+}
+
+/// A character key's data, with any live `<key>.tune.json` overlay applied when it is a custom character
+/// (`custom.is_some()`). Vanilla Open Beta fighters always return their exact store entry untouched.
+pub fn char_data(store: &mvs_store::Store, key: &str) -> Result<Arc<CharData>, DataError> {
+    let base = raw_char_data(store, key)?;
+    if base.custom.is_none() {
+        return Ok(base);
+    }
+    let stamp = tune::stamp_for_chars(store, &[key]);
+    if stamp == 0 {
+        return Ok(base);
+    }
+    let p = path::char(key);
+    let cache_key = format!("{KIND}:{p}@tune:{stamp:016x}");
+    let pack = store.kind(KIND)?;
+    let size = pack.record(&p).map_or(0, |r| r.size as usize);
+    store.cached(
+        &cache_key,
+        || {
+            let mut tuned = CharData::clone(&base);
+            tune::apply_store_tunes(store, &mut tuned);
+            Ok(tuned)
+        },
+        |_| size,
+    )
 }
 
 /// The announcer pack this machine hears (PreferencesManager LoadStoredAnnouncerPackAssetData: the pack at
