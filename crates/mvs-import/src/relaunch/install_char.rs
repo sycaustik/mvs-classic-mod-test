@@ -781,6 +781,20 @@ pub fn install_relaunch_character(
     };
     write_chars(&layer, &manifest).map_err(|e| format!("write chars manifest: {e}"))?;
     let _ = clean_store(&layer, Some(&manifest.as_manifest()), &|_| false);
+    // A tune a `.mvschar` installed was made against the old import: its montages would replace the new ones whole.
+    let stale_tune = layer.join(format!("{char_key}.tune.json"));
+    if stale_tune.is_file() {
+        std::fs::remove_file(&stale_tune).map_err(|e| format!("remove {}: {e}", stale_tune.display()))?;
+        let _ = writeln!(log, "removed stale {}", stale_tune.display());
+    }
+    let live_tune = store_dir.parent().unwrap_or(store_dir).join("mods").join(format!("{char_key}.tune.json"));
+    if live_tune.is_file() {
+        let _ = writeln!(
+            log,
+            "WARNING: {} overrides this import's montages; export it again to see the new moves",
+            live_tune.display()
+        );
+    }
 
     let _ = writeln!(log, "\nSUCCESS: installed {char_key:?} ({:?}) into {}", cmeta.display_name, layer.display());
     if !warnings.is_empty() {
