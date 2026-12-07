@@ -820,7 +820,9 @@ pub fn build_hitframe_notify(
         // mvs-sim `BoxSampler::build` rejects `BoxKind::Hit` shapes with `capsule: true` unless they only overlap
         // `Pawn` (ignoring hurtboxes!). Decompose elongated or two-socket capsules into 2-3 overlapping hit spheres
         // sharing `tag`, so every UE5 shape hits hurtboxes cleanly without failing `BoxSampler::new`.
-        let r = c.radius.clamp(22.0, 90.0);
+        let base_r = c.radius.clamp(22.0, 90.0);
+        let ml_hit = montage_key.to_ascii_lowercase();
+        let r = if ml_hit.contains("air_forward") { (base_r * 1.24).clamp(32.0, 96.0) } else { base_r };
         let distinct_end = c.bone_end.as_deref().filter(|end| !end.eq_ignore_ascii_case(&bone));
         if let Some(end_bone) = distinct_end {
             for (si, lerp_t) in [0.0, 0.5, 1.0].into_iter().enumerate() {
@@ -841,8 +843,8 @@ pub fn build_hitframe_notify(
                 });
             }
         } else {
-            let horiz_span = (c.half_x - r).clamp(0.0, 90.0);
-            let vert_span = (c.half_height - r).clamp(0.0, 90.0);
+            let horiz_span = (c.half_x - base_r).clamp(0.0, 90.0);
+            let vert_span = (c.half_height - base_r).clamp(0.0, 90.0);
             let offsets: Vec<[f64; 3]> = if horiz_span > 6.0 || vert_span > 6.0 {
                 let (base_sx, base_sz, major) =
                     if horiz_span >= vert_span { (horiz_span, 0.0, horiz_span) } else { (0.0, vert_span, vert_span) };
@@ -853,7 +855,7 @@ pub fn build_hitframe_notify(
                 } else {
                     (base_sx, base_sz)
                 };
-                if major > r * 1.15 {
+                if major > base_r * 1.15 {
                     vec![
                         [c.offset[0] - sx, c.offset[1], c.offset[2] - sz],
                         c.offset,
@@ -898,8 +900,8 @@ pub fn build_hitframe_notify(
     };
     let ml = montage_key.to_ascii_lowercase();
     if uses_guitar {
-        // Always include the Axe Bass shaft & blade spheres so guitar swings (Air Forward, Jab 2/3, Down Attack,
-        // Stance Swap) never whiff when a single-socket UE5 collider sits near the wrist!
+        // Always include the Axe Bass shaft & blade spheres so guitar swings (Air Forward, Jab 1/2, Down Attack,
+        // Rock Out, Stance Swap) have full coverage across the whole blade!
         push_unique(&mut tags, "GuitarHitBox");
     }
     if ml.contains("combo_01") || ml.contains("combo1") {
@@ -913,13 +915,21 @@ pub fn build_hitframe_notify(
         || ml.contains("air_forward")
     {
         push_unique(&mut tags, "FrontSweepHitBox");
+        if ml.contains("combo_03") || ml.contains("combo3") || ml.contains("air_forward") {
+            push_unique(&mut tags, "WideSpinHitBox");
+        }
     } else if ml.contains("attack_neutral")
         || ml.contains("air_neutral_special")
         || ml.contains("special_forward_intro")
         || ml.contains("special_neutral")
+        || ml.contains("finisher")
     {
         push_unique(&mut tags, "WideSpinHitBox");
         push_unique(&mut tags, "FrontSweepHitBox");
+        if ml.contains("attack_neutral") {
+            push_unique(&mut tags, "RightHandHitBox");
+            push_unique(&mut tags, "LeftHandHitBox");
+        }
     }
 
     let (def_bkb, def_kbs, def_dir, is_jab_linker) = default_move_kb(montage_key, slot);
@@ -930,25 +940,27 @@ pub fn build_hitframe_notify(
     let mut hp_frames = hb.hitpause_frames;
     let mut vacuum = hb.vacuum.clone();
 
-    // Ensure Jab 1 & Jab 2 stay true horizontal combo linkers (never popping the opponent overhead out of Jab 2 / 3).
+    // Ensure Jab 1 (Slash & Rock Swipe) stays a true horizontal combo linker straight into the Bass Strum finisher.
     if is_jab_linker {
-        base_kb = base_kb.min(260.0);
-        kb_scaling = kb_scaling.min(0.50);
-        kb_dir = (0.96, 0.20);
-        hitstun_mult = hitstun_mult.max(1.45);
+        base_kb = base_kb.min(180.0);
+        kb_scaling = kb_scaling.min(0.25);
+        kb_dir = (0.96, 0.18);
+        hitstun_mult = hitstun_mult.max(1.80);
         hp_frames = hp_frames.clamp(3, 5);
-        vacuum = Some(Ue5Vacuum { socket: "VacuumFront".into(), offset: (0.0, 0.0), duration: 0.15, strength: 0.88 });
+        vacuum = Some(Ue5Vacuum { socket: "VacuumFront".into(), offset: (0.0, 0.0), duration: 0.18, strength: 0.92 });
     } else if slot.is_multi_hit_linker {
-        // Non-final hits of multi-hit ground normals (Ground Neutral Stake Spin Hit 1, Ground Down Chop Hit 1) pull
-        // cleanly into the follow-up hit instead of launching out of range!
-        base_kb = base_kb.min(280.0);
-        kb_scaling = kb_scaling.min(0.65);
-        if kb_dir.1 > 0.60 {
-            kb_dir = (0.86, 0.35);
+        // Non-final hits of multi-hit attacks (Ground Neutral Stake Spin Hits 1-2, Ground Down Chop Hit 1, Rock Out
+        // Hit 1) pull cleanly into the follow-up hit instead of launching out of range!
+        base_kb = base_kb.min(140.0);
+        kb_scaling = kb_scaling.min(0.20);
+        if ml.contains("attack_down") {
+            kb_dir = (0.55, 0.83);
+        } else {
+            kb_dir = (0.94, 0.14);
         }
-        hitstun_mult = hitstun_mult.max(1.40);
+        hitstun_mult = hitstun_mult.max(1.90);
         hp_frames = hp_frames.clamp(3, 5);
-        vacuum = Some(Ue5Vacuum { socket: "VacuumFront".into(), offset: (0.0, 0.0), duration: 0.16, strength: 0.88 });
+        vacuum = Some(Ue5Vacuum { socket: "VacuumFront".into(), offset: (0.0, 0.0), duration: 0.20, strength: 0.94 });
     }
 
     let mut p = DataProps::new();

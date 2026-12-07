@@ -274,13 +274,30 @@ pub(crate) fn resolve_ue5_bone_or_socket(
             }
         }
     }
-    if ql.contains("guitar") || ql.contains("bass") || ql.contains("axe") || ql.contains("weapon") {
+    if ql.contains("guitar")
+        || ql.contains("bass")
+        || ql.contains("axe")
+        || ql.contains("axhead")
+        || ql.contains("ax_head")
+        || ql.contains("axprop")
+        || ql.contains("weapon")
+    {
         if let Some(gi) = guitar_idx {
             return gi;
         }
         if let Some(i) = find_bone_fuzzy(bones, &["fml_un_R_wrist", "hand_r"], &["r_wrist", "r_hand"]) {
             return i;
         }
+    }
+    if (ql.contains("prop1") || ql.contains("stake1"))
+        && let Some(i) = find_bone_fuzzy(bones, &["fml_un_R_wrist", "hand_r"], &["r_wrist", "r_hand"])
+    {
+        return i;
+    }
+    if (ql.contains("prop2") || ql.contains("stake2"))
+        && let Some(i) = find_bone_fuzzy(bones, &["fml_un_L_wrist", "hand_l"], &["l_wrist", "l_hand"])
+    {
+        return i;
     }
     if (ql.contains("l_hand") || ql.contains("hand_l") || ql.contains("left_hand") || ql.contains("l_wrist"))
         && let Some(i) = find_bone_fuzzy(bones, &["fml_un_L_wrist", "hand_l"], &["l_wrist", "l_hand"])
@@ -515,7 +532,7 @@ pub fn build_default_shapes(
             bone: &g_bone,
             loc: guitar_offsets.0,
             bone_space: true,
-            radius: 36.0,
+            radius: 48.0,
         },
         HitDef {
             name: "Hit_GuitarBlade",
@@ -523,7 +540,7 @@ pub fn build_default_shapes(
             bone: &g_bone,
             loc: guitar_offsets.1,
             bone_space: true,
-            radius: 46.0,
+            radius: 64.0,
         },
         HitDef {
             name: "Hit_Head",
@@ -532,6 +549,48 @@ pub fn build_default_shapes(
             loc: [0.0, 0.0, 10.0],
             bone_space: false,
             radius: 40.0,
+        },
+        // Root-anchored Bat/Demon Form hitboxes: human body bones (`fml_un_COM`) can collapse or shift when
+        // `showMarceline = 0, showBat = 1`, whereas `Root` always stays locked to the actor's exact world position!
+        HitDef {
+            name: "Hit_BatBody",
+            tag: "BatBodyHitBox",
+            bone: "Root",
+            loc: [0.0, 0.0, 95.0],
+            bone_space: false,
+            radius: 74.0,
+        },
+        HitDef {
+            name: "Hit_BatFront",
+            tag: "BatFrontHitBox",
+            bone: "Root",
+            loc: [80.0, 0.0, 95.0],
+            bone_space: false,
+            radius: 72.0,
+        },
+        HitDef {
+            name: "Hit_BatUp",
+            tag: "BatUpHitBox",
+            bone: "Root",
+            loc: [12.0, 0.0, 152.0],
+            bone_space: false,
+            radius: 74.0,
+        },
+        HitDef {
+            name: "Hit_BatDown",
+            tag: "BatDownHitBox",
+            bone: "Root",
+            loc: [20.0, 0.0, 44.0],
+            bone_space: false,
+            radius: 74.0,
+        },
+        HitDef {
+            name: "Hit_BatSlam",
+            tag: "BatSlamHitBox",
+            bone: "Root",
+            loc: [10.0, 0.0, 42.0],
+            bone_space: false,
+            radius: 114.0,
         },
     ];
     for d in hit_defs {
@@ -559,21 +618,28 @@ pub fn build_default_shapes(
     }
 
     // 4. Sockets (for VacuumKnockback, projectile spawns, and VFX anchors).
-    // Include `socket:VacuumFront` directly in front of COM so Jab 1 / Jab 2 combo vacuum pulls cleanly into Jab 2 / 3.
-    out.push(BakeShapeDef {
-        name: "socket:VacuumFront".into(),
-        kind: BoxKind::Socket,
-        bone: com.clone(),
-        bone2: None,
-        lerp_t: 0.0,
-        tags: Vec::new(),
-        loc: [62.0, 0.0, 8.0],
-        bone_space: false,
-        radius: 0.0,
-        half_height: 0.0,
-        capsule: false,
-        abs_scale: false,
-    });
+    // Include `socket:VacuumFront` (COM) plus Root-anchored `socket:BatVacuum*` for Bat specials!
+    for &(sname, sbone, sloc) in &[
+        ("socket:VacuumFront", com.as_str(), [62.0, 0.0, 8.0]),
+        ("socket:BatVacuumFront", "Root", [78.0, 0.0, 95.0]),
+        ("socket:BatVacuumUp", "Root", [12.0, 0.0, 145.0]),
+        ("socket:BatVacuumDown", "Root", [18.0, 0.0, 40.0]),
+    ] {
+        out.push(BakeShapeDef {
+            name: sname.into(),
+            kind: BoxKind::Socket,
+            bone: sbone.into(),
+            bone2: None,
+            lerp_t: 0.0,
+            tags: Vec::new(),
+            loc: sloc,
+            bone_space: false,
+            radius: 0.0,
+            half_height: 0.0,
+            capsule: false,
+            abs_scale: false,
+        });
+    }
     let root_idx = find_bone_ci(bones, "Root").unwrap_or(0);
     let com_idx = find_bone_ci(bones, &com);
     let g_idx = find_bone_ci(bones, &g_bone);
@@ -1511,6 +1577,9 @@ mod tests {
         assert_eq!(resolve_ue5_bone_or_socket(&bones, "L_Hand", Some(1), Some(7), 0), 4);
         assert_eq!(resolve_ue5_bone_or_socket(&bones, "R_Foot", Some(1), Some(7), 0), 5);
         assert_eq!(resolve_ue5_bone_or_socket(&bones, "Guitar", Some(1), Some(7), 0), 7);
+        assert_eq!(resolve_ue5_bone_or_socket(&bones, "fml_un_C_axHead", Some(1), Some(7), 0), 7);
+        assert_eq!(resolve_ue5_bone_or_socket(&bones, "fml_un_C_prop1", Some(1), Some(7), 0), 3);
+        assert_eq!(resolve_ue5_bone_or_socket(&bones, "fml_un_C_prop2", Some(1), Some(7), 0), 4);
         assert_eq!(resolve_ue5_bone_or_socket(&bones, "__COM__", Some(1), Some(7), 0), 1);
         assert_eq!(resolve_ue5_bone_or_socket(&bones, "UnknownSocket", Some(1), Some(7), 0), 1);
         assert_eq!(resolve_ue5_bone_or_socket(&bones, "Root", Some(1), Some(7), 0), 0);
