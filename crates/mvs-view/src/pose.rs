@@ -88,6 +88,9 @@ struct MontageView {
     own: Option<Mat4>,
     /// The view's shown bones in component space (scratch of the own case).
     cs: Vec<Mat4>,
+    /// Opt-in custom/relaunch transformation flag: hide the fighter's main body & submesh parts while this montage mesh
+    /// is spawned (so an independent-skeleton form replaces the base body cleanly and vanishes when the montage ends).
+    hide_owner_body: bool,
 }
 
 /// Where a component mesh hangs (montageMeshAttach's result): the view bone (None: the model) and the matrix under
@@ -2048,7 +2051,19 @@ fn place_montage_meshes(r: &mut Rec, w: &World, draws: &FighterDraws, meshes: &M
         let skin =
             info.skeleton.is_some().then(|| SocketSkin::new(&info, clips, mesh_clip(clips, data, anim_of(e.anim))));
         let own = own.then_some(matrix);
-        let mut mv = MontageView { name: e.mesh, info, mats, bone, matrix, skin, anim: e.anim, own, cs: Vec::new() };
+        let hide_owner_body = spawn.and_then(|p| p.get("HideOwnerBody")).and_then(Value::as_bool).unwrap_or(false);
+        let mut mv = MontageView {
+            name: e.mesh,
+            info,
+            mats,
+            bone,
+            matrix,
+            skin,
+            anim: e.anim,
+            own,
+            cs: Vec::new(),
+            hide_owner_body,
+        };
         pose_montage_mesh(&r.view, &mut mv, f64::from(e.age) * STEP, e.looping, clips);
         r.montage.push(mv);
     }
@@ -2120,7 +2135,19 @@ pub(crate) fn preview_mesh_add(
     let anim = p.get("Animation").and_then(Value::as_str).filter(|s| !s.is_empty());
     let skin = info.skeleton.is_some().then(|| SocketSkin::new(&info, clips, mesh_clip(clips, &cd.fighter, anim)));
     let own = own.then_some(matrix);
-    r.montage.push(MontageView { name: mesh, info, mats, bone, matrix, skin, anim: mesh, own, cs: Vec::new() });
+    let hide_owner_body = p.get("HideOwnerBody").and_then(Value::as_bool).unwrap_or(false);
+    r.montage.push(MontageView {
+        name: mesh,
+        info,
+        mats,
+        bone,
+        matrix,
+        skin,
+        anim: mesh,
+        own,
+        cs: Vec::new(),
+        hide_owner_body,
+    });
     Ok(true)
 }
 
@@ -2609,7 +2636,8 @@ pub(crate) fn meshes_into(r: &Rec, cs: &[Mat4], cs_ue: &[Mat4], out: &mut Vec<Me
     let drawn = |p: &mut MeshPose, m: &ViewMesh| {
         p.shown.extend(m.info.sections.iter().map(|s| !s.disabled && m.mats.get(s.slot).is_some_and(Option::is_some)));
     };
-    if !r.view.parts_only {
+    let hide_body = r.montage.iter().any(|mv| mv.hide_owner_body);
+    if !r.view.parts_only && !hide_body {
         let body = out.next();
         skinned(body, &r.body, None, stencil);
         drawn(body, &r.body);
@@ -2639,12 +2667,14 @@ pub(crate) fn meshes_into(r: &Rec, cs: &[Mat4], cs_ue: &[Mat4], out: &mut Vec<Me
             }
         }
     };
-    for (k, p) in r.parts.iter().enumerate() {
-        if r.view.part_on[k] {
-            let m = out.next();
-            part(m, k, p, stencil);
-            drawn(m, p);
-            own(m, p);
+    if !hide_body {
+        for (k, p) in r.parts.iter().enumerate() {
+            if r.view.part_on[k] {
+                let m = out.next();
+                part(m, k, p, stencil);
+                drawn(m, p);
+                own(m, p);
+            }
         }
     }
     // Deviation: the main mesh's overlay copy leaves out a disabled section, where the view draws it (no Shaggy mesh

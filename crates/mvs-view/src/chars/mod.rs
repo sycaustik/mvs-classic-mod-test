@@ -23,6 +23,7 @@ pub(crate) mod batman;
 pub(crate) mod black_adam;
 pub(crate) mod bugs;
 pub(crate) mod creature;
+pub(crate) mod custom;
 pub(crate) mod finn;
 pub(crate) mod garnet;
 pub(crate) mod gizmo;
@@ -362,6 +363,9 @@ pub(crate) fn render_of_data(key: &str, custom: Option<&mvs_data::CustomCharMeta
     }
     if let Some(base) = custom.and_then(|m| m.base_render.as_deref()) {
         return render_of(base);
+    }
+    if custom.is_some() {
+        return &custom::CUSTOM_GENERIC;
     }
     &CharRender::GENERIC
 }

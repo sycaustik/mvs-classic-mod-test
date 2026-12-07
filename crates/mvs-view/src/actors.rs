@@ -938,18 +938,22 @@ impl ActorViews {
             .and_then(|p| p.skin.as_deref());
         let skin = host.draws_of(w, from).and_then(|dr| crate::skins::skin_of(fd, dr, pick).ok());
         let part = sub_mesh.as_ref().and_then(|k| skin.as_ref()?.parts.iter().find(|p| p.key.eq_ignore_ascii_case(k)));
-        let (Some(skin), Some(part)) = (skin.as_ref(), part) else {
+        let (info, keys) = if let (Some(skin), Some(part)) = (skin.as_ref(), part) {
+            let info = part.path.as_deref().and_then(|p| host.mesh(p));
+            let keys = host.draws_of(w, from).and_then(|d| {
+                if part.own {
+                    d.actor(&part.mesh, None).map(|a| a.1)
+                } else {
+                    d.set(&skin.name, &part.key, Variant::Local).ok()
+                }
+            });
+            (info, keys)
+        } else if let Some((path, keys)) = host.draws_of(w, from).and_then(|d| d.actor(mesh, None)) {
+            (host.mesh(&path), Some(keys))
+        } else {
             warn_once(&mut self.undrawn, format!("{name}: actor mesh {mesh} is not a skin sub-mesh"));
             return View::Shared;
         };
-        let info = part.path.as_deref().and_then(|p| host.mesh(p));
-        let keys = host.draws_of(w, from).and_then(|d| {
-            if part.own {
-                d.actor(&part.mesh, None).map(|a| a.1)
-            } else {
-                d.set(&skin.name, &part.key, Variant::Local).ok()
-            }
-        });
         let (Some(info), Some(keys)) = (info, keys) else {
             warn_once(&mut self.undrawn, format!("{name}: actor mesh {mesh} not loaded"));
             return View::Shared;
