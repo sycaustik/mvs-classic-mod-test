@@ -50,6 +50,7 @@ pub struct Ue5Collider {
     pub bone: Option<String>,
     pub offset: [f64; 3],
     pub radius: f64,
+    pub half_x: f64,
     pub half_height: f64,
     pub capsule: bool,
 }
@@ -205,11 +206,25 @@ pub fn extract_colliders_from_value(
                     .or_else(|| ext_vec.map(|e| e.1));
 
             if radius.is_some() || (width.is_some() && height.is_some()) {
+                let hx = width.map(|w| (w * 0.5).clamp(14.0, 150.0));
+                let hy = height.map(|h| {
+                    // `HalfHeight` / `CapsuleHalfHeight` / `ExtentY` are already half-extents; plain `Height` is full.
+                    let is_half =
+                        struct_get_ci(st, &["HalfHeight", "CapsuleHalfHeight", "ExtentY", "HalfSize", "HalfExtents"])
+                            .is_some();
+                    (if is_half { h } else { h * 0.5 }).clamp(14.0, 160.0)
+                });
                 let r = radius
-                    .unwrap_or_else(|| width.unwrap_or(42.0).max(height.unwrap_or(42.0)) * 0.5)
-                    .clamp(14.0, 115.0);
-                let hh = height.unwrap_or(r).clamp(r, 160.0);
-                let capsule = hh > r + 4.0;
+                    .unwrap_or_else(|| match (hx, hy) {
+                        (Some(x), Some(y)) => x.min(y),
+                        (Some(x), None) => x,
+                        (None, Some(y)) => y,
+                        (None, None) => 42.0,
+                    })
+                    .clamp(14.0, 95.0);
+                let half_x = hx.unwrap_or(r).clamp(r, 150.0);
+                let hh = hy.unwrap_or(r).clamp(r, 160.0);
+                let capsule = hh > r + 4.0 || half_x > r + 4.0;
                 let bone = struct_get_ci(
                     st,
                     &["BoneName", "SocketName", "AttachBone", "AttachSocket", "Bone", "Socket", "AttachName"],
@@ -226,6 +241,7 @@ pub fn extract_colliders_from_value(
                     bone,
                     offset: [off_xy.0.clamp(-220.0, 220.0), 0.0, off_xy.1.clamp(-220.0, 220.0)],
                     radius: r,
+                    half_x,
                     half_height: hh,
                     capsule,
                 });
@@ -495,7 +511,18 @@ pub fn decode_montage_combat_notifies(
             if let Some(ip) = ip
                 && let Some(sd) = struct_get_ci(ip, &["SpawnerData"]).and_then(UeValue::as_struct)
             {
-                hint = format!("{sd:?}").chars().take(160).collect();
+                let mut parts: Vec<String> = Vec::new();
+                for v in sd.values() {
+                    if let Some(p) = v.as_object_path() {
+                        parts.push(p);
+                    } else if let Some(s) = v.as_str()
+                        && !s.is_empty()
+                        && s != "None"
+                    {
+                        parts.push(s.to_owned());
+                    }
+                }
+                hint = parts.join(" ");
                 if let Some(off) = fixed_vec2(struct_get_ci(sd, &["Offset", "SpawnOffset"])) {
                     offset_xy = (off.0.clamp(-200.0, 200.0), off.1.clamp(-100.0, 220.0));
                 }
@@ -537,14 +564,10 @@ pub fn choose_fallback_hitbox_tags(montage_name: &str, uses_guitar: bool) -> Vec
 fn default_move_kb(montage_key: &str, slot: HitSlotHint<'_>) -> (f64, f64, (f64, f64), bool) {
     let l = montage_key.to_ascii_lowercase();
     let d = slot.direction.to_ascii_lowercase();
+    // Strictly match Jab 1 & Jab 2 linkers (NEVER `slot.combo_step == 1` alone, which also tags Ground Down/Neutral/Up!).
     let is_jab_linker = !slot.is_air
         && !slot.is_special
-        && (slot.combo_step == 1
-            || slot.combo_step == 2
-            || l.contains("combo_01")
-            || l.contains("combo_02")
-            || l.contains("combo1")
-            || l.contains("combo2"))
+        && (l.contains("combo_01") || l.contains("combo_02") || l.contains("combo1") || l.contains("combo2"))
         && !l.contains("combo_03")
         && !l.contains("combo3");
     if is_jab_linker {
@@ -587,18 +610,56 @@ pub fn build_hitframe_notify(
         let tag = format!("UE5Hit_{montage_key}_{hit_idx}_{ci}");
         let bone_space = c.bone.is_some();
         let bone = c.bone.clone().unwrap_or_else(|| "Root".into());
-        extra_shapes.push(BakeShapeDef {
-            name: format!("Shape_{tag}"),
-            kind: BoxKind::Hit,
-            bone,
-            tags: vec![tag.clone()],
-            loc: c.offset,
-            bone_space,
-            radius: c.radius,
-            half_height: c.half_height,
-            capsule: c.capsule,
-            abs_scale: true,
-        });
+        // mvs-sim `BoxSampler::build` rejects `BoxKind::Hit` shapes with `capsule: true` unless they only overlap
+        // `Pawn` (ignoring hurtboxes!). Decompose elongated capsules/boxes into 2-3 overlapping hit spheres sharing
+        // `tag`, so every UE5 shape hits hurtboxes cleanly without failing `BoxSampler::new`.
+        let r = c.radius.clamp(14.0, 95.0);
+        let horiz_span = (c.half_x - r).clamp(0.0, 90.0);
+        let vert_span = (c.half_height - r).clamp(0.0, 90.0);
+        let offsets: Vec<[f64; 3]> = if horiz_span > 6.0 && horiz_span >= vert_span {
+            if horiz_span > r * 1.15 {
+                vec![
+                    [c.offset[0] - horiz_span, c.offset[1], c.offset[2]],
+                    c.offset,
+                    [c.offset[0] + horiz_span, c.offset[1], c.offset[2]],
+                ]
+            } else {
+                vec![
+                    [c.offset[0] - horiz_span, c.offset[1], c.offset[2]],
+                    [c.offset[0] + horiz_span, c.offset[1], c.offset[2]],
+                ]
+            }
+        } else if vert_span > 6.0 {
+            if vert_span > r * 1.15 {
+                vec![
+                    [c.offset[0], c.offset[1], c.offset[2] - vert_span],
+                    c.offset,
+                    [c.offset[0], c.offset[1], c.offset[2] + vert_span],
+                ]
+            } else {
+                vec![
+                    [c.offset[0], c.offset[1], c.offset[2] - vert_span],
+                    [c.offset[0], c.offset[1], c.offset[2] + vert_span],
+                ]
+            }
+        } else {
+            vec![c.offset]
+        };
+        for (si, loc) in offsets.into_iter().enumerate() {
+            let name = if si == 0 { format!("Shape_{tag}") } else { format!("Shape_{tag}_{si}") };
+            extra_shapes.push(BakeShapeDef {
+                name,
+                kind: BoxKind::Hit,
+                bone: bone.clone(),
+                tags: vec![tag.clone()],
+                loc,
+                bone_space,
+                radius: r,
+                half_height: r,
+                capsule: false,
+                abs_scale: true,
+            });
+        }
         tags.push(tag);
     }
     if tags.is_empty() {
@@ -653,9 +714,9 @@ pub fn build_hitframe_notify(
         vp.insert("VacuumTowardsInstigatingFighter".into(), DataValue::Bool(true));
         vp.insert("VacuumTargetSocket".into(), DataValue::Str(vac.socket.clone()));
         let mut voff = DataProps::new();
-        voff.insert("X".into(), DataValue::Num(0.0));
-        voff.insert("Y".into(), DataValue::Num(vac.offset.0));
-        voff.insert("Z".into(), DataValue::Num(vac.offset.1));
+        // `mvs-sim` `vacuum_knockback` reads 2D `(X=fwd, Y=up)` via `vec_of`.
+        voff.insert("X".into(), DataValue::Num(vac.offset.0));
+        voff.insert("Y".into(), DataValue::Num(vac.offset.1));
         vp.insert("VacuumSocketOffset".into(), DataValue::Obj(voff));
         vp.insert("VacuumDuration".into(), DataValue::Num(vac.duration));
         p.insert("VacuumInfo".into(), DataValue::Obj(vp));
@@ -884,6 +945,24 @@ mod tests {
         );
         assert!(jab.p.get("BaseKnockBack").and_then(DataValue::as_f64).unwrap() <= 440.0);
         assert_eq!(jab.p.get("VacuumKnockback").and_then(DataValue::as_bool), Some(true));
+        let voff = jab
+            .p
+            .get("VacuumInfo")
+            .and_then(DataValue::as_obj)
+            .and_then(|v| v.get("VacuumSocketOffset"))
+            .and_then(DataValue::as_obj)
+            .unwrap();
+        assert!(voff.contains_key("X") && voff.contains_key("Y") && !voff.contains_key("Z"));
+
+        // Non-jab Ground Down/Neutral/Up normals with combo_step == 1 MUST NOT be capped to 440!
+        let gnd_up = build_default_hitframe_notify(
+            "C031_Attack_Up_Montage",
+            0.2,
+            0.08,
+            true,
+            HitSlotHint { is_air: false, is_special: false, combo_step: 1, direction: "Up" },
+        );
+        assert!(gnd_up.p.get("BaseKnockBack").and_then(DataValue::as_f64).unwrap() >= 1000.0);
 
         let dair = build_default_hitframe_notify(
             "C031_Attack_Air_Down_Montage",
@@ -894,5 +973,55 @@ mod tests {
         );
         let dir = dair.p.get("KnockBackDirection").and_then(DataValue::as_obj).unwrap();
         assert!(dir.get("Y").and_then(DataValue::as_f64).unwrap() < -0.9);
+    }
+
+    #[test]
+    fn elongated_ue5_hit_colliders_decompose_into_hit_spheres_never_capsules() {
+        let hb = Ue5HitboxNotify {
+            t: 0.1,
+            dur: 0.08,
+            damage: 6.0,
+            base_kb: 1400.0,
+            kb_scaling: 14.0,
+            kb_dir: (0.85, 0.52),
+            has_base_kb: true,
+            has_kb_scale: true,
+            has_kb_dir: true,
+            hitpause_frames: 6,
+            hitstun_mult: 1.0,
+            kbi_mult: 1.0,
+            attack_decay_tag: None,
+            vacuum: None,
+            colliders: vec![
+                Ue5Collider {
+                    bone: None,
+                    offset: [40.0, 0.0, 90.0],
+                    radius: 30.0,
+                    half_x: 30.0,
+                    half_height: 85.0,
+                    capsule: true,
+                },
+                Ue5Collider {
+                    bone: None,
+                    offset: [55.0, 0.0, 80.0],
+                    radius: 28.0,
+                    half_x: 90.0,
+                    half_height: 28.0,
+                    capsule: true,
+                },
+            ],
+            raw_keys: Vec::new(),
+        };
+        let mut shapes = Vec::new();
+        let _ = build_hitframe_notify(
+            "C031_Attack_Down_Montage",
+            0,
+            &hb,
+            true,
+            HitSlotHint { is_air: false, is_special: false, combo_step: 1, direction: "Down" },
+            &mut shapes,
+        );
+        assert!(shapes.len() >= 4, "expected decomposed spheres, got {}", shapes.len());
+        assert!(shapes.iter().all(|s| s.kind == BoxKind::Hit && !s.capsule));
     }
 }

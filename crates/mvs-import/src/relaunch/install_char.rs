@@ -227,6 +227,8 @@ struct PatchSummary {
     baked_shapes: usize,
     baked_anims: usize,
     sample_hitbox_keys: Vec<String>,
+    sample_curves: Vec<String>,
+    sample_colliders: Vec<String>,
 }
 
 /// Converts a Relaunch character matching `char_filter` from `relaunch_dir` and installs it into `<store_dir>/chars/`.
@@ -691,7 +693,7 @@ pub fn install_relaunch_character(
     }
     let _ = writeln!(
         log,
-        "\n--- SUBMESHES, WEAPONS, FORMS & BOXES ---\n  registered subs: {:?}\n  hidden at idle:  {:?}\n  guitar bone:     {:?} (idle_pos={:.1?}, idle_scale={:.3}, idle_hand_dist={:.1}, active_clips={})\n  guitar clips:    {:?}\n  demon/bat form:  bat={:?} wings={:?} bat_anims({}): {:?}\n  demon detected:  idle_h={:.1} idle_arm={:.1} demon_clips({}): {:?}\n  projectiles:     stake={:?} amp={:?}\n  baked BoxIndex:  shapes={} anims={} collider_sets={} hb_keys={:?}",
+        "\n--- SUBMESHES, WEAPONS, FORMS & BOXES ---\n  registered subs: {:?}\n  hidden at idle:  {:?}\n  guitar bone:     {:?} (idle_pos={:.1?}, idle_scale={:.3}, idle_hand_dist={:.1}, active_clips={})\n  guitar clips:    {:?}\n  demon/bat form:  bat={:?} wings={:?} bat_anims({}): {:?}\n  demon detected:  idle_h={:.1} idle_arm={:.1} demon_clips({}): {:?}\n  anim curves:     {:?}\n  projectiles:     stake={:?} amp={:?}\n  baked BoxIndex:  shapes={} anims={} collider_sets={} hb_keys={:?}\n  sample colliders: {:?}",
         char_data.fighter.skin.sub_meshes.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
         char_data.def.sub_hidden,
         summary.guitar_bone,
@@ -708,12 +710,14 @@ pub fn install_relaunch_character(
         summary.idle_arm_span,
         summary.demon_clips.len(),
         summary.demon_clips.iter().take(16).collect::<Vec<_>>(),
+        summary.sample_curves,
         summary.stake_mesh,
         summary.amp_mesh,
         summary.baked_shapes,
         summary.baked_anims,
         external_collider_sets.len(),
         summary.sample_hitbox_keys,
+        summary.sample_colliders,
     );
     let _ = writeln!(log, "\n--- CONVERTED MESHES ({}) ---", mesh_meta.len());
     for (p, m) in &mesh_meta {
@@ -1886,6 +1890,14 @@ fn patch_char_data(
                 if summary.sample_hitbox_keys.is_empty() && !hb.raw_keys.is_empty() {
                     summary.sample_hitbox_keys.clone_from(&hb.raw_keys);
                 }
+                for c in &hb.colliders {
+                    if summary.sample_colliders.len() < 8 {
+                        summary.sample_colliders.push(format!(
+                            "{}(bone={:?}, off=({:.0},{:.0}), r={:.0}, hx={:.0}, hh={:.0})",
+                            src.asset_name, c.bone, c.offset[0], c.offset[2], c.radius, c.half_x, c.half_height
+                        ));
+                    }
+                }
                 if let Some(ref v) = hb.vacuum
                     && !v.socket.is_empty()
                     && v.socket != "None"
@@ -1954,6 +1966,7 @@ fn patch_char_data(
         summary.idle_arm_span = baked.idle_arm_span;
         summary.guitar_clips = baked.guitar_windows.keys().cloned().collect();
         summary.demon_clips = baked.demon_windows.keys().cloned().collect();
+        summary.sample_curves = baked.sample_curves;
         summary.baked_shapes = baked.index.shapes.len();
         summary.baked_anims = baked.index.anims.len();
         guitar_windows = baked.guitar_windows;
@@ -2072,8 +2085,8 @@ fn patch_char_data(
                 || src.sections.iter().any(|s| s.name.to_ascii_lowercase().contains("charge"))
                 || src_low.contains("charge"));
 
-        // Strip donor-specific notifies, old hitframes, old submesh/spawner notifies, and stale charge notifies
-        // (we re-emit clean early-release + dodge-cancelable charges below whenever `has_ue5_charge` is true!).
+        // Strip donor-specific notifies, old hitframes, old submesh/spawner notifies, and stale charge/section-jump
+        // notifies (we re-emit clean early-release + dodge-cancelable charges below whenever `has_ue5_charge` is true).
         mtg.notifies.retain(|n| {
             let nl = n.cls.to_ascii_lowercase();
             is_generic_combat_notify(&n.cls)
@@ -2082,7 +2095,9 @@ fn patch_char_data(
                 && !nl.contains("spawner")
                 && !nl.contains("chargingattack")
                 && !nl.contains("chargeholdui")
-                && !nl.contains("buttonholdsectionjump")
+                && !nl.contains("sectionjump")
+                && !nl.contains("buttonhold")
+                && !nl.contains("buttonpressed")
         });
         // If UE5 provided real movement commands, replace donor Shaggy movement/gravity notifies cleanly.
         if !src.combat.moves.is_empty() {
@@ -2319,18 +2334,19 @@ fn patch_char_data(
         }
 
         // 5. Wire real 440-bone Bat/Demon transformation (with HideOwnerBody: true & frame-locked animation)!
-        // Prefer Phase 2's automatic rig-stretch / curve `d_spans` so EVERY clip that stretches into Demon
-        // proportions (including Shaggy_Charge_Montage!) cleanly swaps to Demon Form and NEVER stretches her human body!
-        let fallback_demon = demon_windows.is_empty()
-            && is_special_slot
+        // Only transform on special attacks (or clips explicitly named `_b_`/`demon`/`monster`), NEVER on normal
+        // attacks (Jab 1/2/3, Neutral/Up/Down, Air normals) or emotes!
+        let demon_eligible =
+            is_special_slot || src_low.contains("_b_") || src_low.contains("demon") || src_low.contains("monster");
+        let fallback_demon = demon_eligible
             && !uses_guitar
-            && (src_low.contains("special_down")
+            && (src_low.contains("special_forward")
                 || src_low.contains("special_up")
-                || src_low.contains("air_special_forward")
+                || src_low.contains("air_special_down")
                 || src_low.contains("air_neutral_special")
-                || src_low.contains("bat")
+                || src_low.contains("_b_")
                 || src_low.contains("demon"));
-        let effective_demon_spans: Vec<(f64, f64)> = if !d_spans.is_empty() {
+        let effective_demon_spans: Vec<(f64, f64)> = if demon_eligible && !d_spans.is_empty() {
             d_spans
         } else if fallback_demon {
             let active_end =
@@ -2393,31 +2409,22 @@ fn patch_char_data(
             demon_spawned = true;
         }
 
-        // 6. Wire real Stake (CustomProjectileA_C) & Amp/Note (CustomProjectileB_C) projectile spawns!
+        // 6. Wire real Stake (CustomProjectileA_C) & Amp/Speaker (CustomProjectileB_C) projectile spawns!
+        // Restrict strictly to special moves (never spray projectiles on normal attacks like Neutral Air!) and at
+        // most one projectile spawn per special montage.
         let mut spawn_count = 0usize;
-        if !src.combat.spawns.is_empty() {
-            for sp in &src.combat.spawns {
-                let hl = sp.hint.to_ascii_lowercase();
-                let explicit_proj = hl.contains("stake")
-                    || hl.contains("amp")
-                    || hl.contains("speaker")
-                    || hl.contains("proj")
-                    || hl.contains("note")
-                    || hl.contains("music");
-                if !is_special_slot && !explicit_proj {
-                    continue;
-                }
-                let is_amp = hl.contains("amp")
-                    || hl.contains("speaker")
-                    || hl.contains("note")
-                    || hl.contains("music")
-                    || src_low.contains("special_down");
-                let cls = if is_amp { "CustomProjectileB_C" } else { "CustomProjectileA_C" };
-                let (init_spd, max_spd) = if is_amp { (1000.0, 1200.0) } else { (1750.0, 1950.0) };
-                let t0 = sp.t.clamp(0.05, (new_len - 0.06).max(0.05));
-                mtg.notifies.push(build_spawner_notify(cls, t0, sp.offset_xy, (1.0, 0.0), init_spd, max_spd));
-                spawn_count += 1;
-            }
+        if is_special_slot && let Some(sp) = src.combat.spawns.first() {
+            let hl = sp.hint.to_ascii_lowercase();
+            let is_amp = hl.contains("amp")
+                || hl.contains("speaker")
+                || hl.contains("note")
+                || hl.contains("music")
+                || src_low.contains("special_down");
+            let cls = if is_amp { "CustomProjectileB_C" } else { "CustomProjectileA_C" };
+            let (init_spd, max_spd) = if is_amp { (1000.0, 1200.0) } else { (1750.0, 1950.0) };
+            let t0 = sp.t.clamp(0.05, (new_len - 0.06).max(0.05));
+            mtg.notifies.push(build_spawner_notify(cls, t0, sp.offset_xy, (1.0, 0.0), init_spd, max_spd));
+            spawn_count += 1;
         }
         if spawn_count == 0
             && is_special_slot

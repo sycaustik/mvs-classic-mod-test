@@ -41,6 +41,7 @@ pub struct BakedBoxes {
     pub idle_hand_dist: f64,
     pub idle_body_height: f64,
     pub idle_arm_span: f64,
+    pub sample_curves: Vec<String>,
 }
 
 type Quat = [f64; 4];
@@ -562,7 +563,9 @@ pub fn bake_relaunch_boxes(
             tags: s.tags.clone(),
             order: Some(i as i32),
             is_2d: false,
-            capsule: s.capsule,
+            // mvs-sim `shape_channels` rejects `BoxKind::Hit` capsules unless `overlaps == ["Pawn"]` (which wouldn't
+            // hit hurtboxes), so elongated hit colliders are decomposed into overlapping hit spheres (`capsule: false`).
+            capsule: if s.kind == BoxKind::Hit { false } else { s.capsule },
             abs_scale: s.abs_scale.then_some(true),
             radius: s.radius,
             half_height: s.half_height,
@@ -769,6 +772,7 @@ pub fn bake_relaunch_boxes(
     let mut data: Vec<f32> = Vec::new();
     let mut guitar_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
     let mut demon_windows: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
+    let mut sample_curves: Vec<String> = Vec::new();
 
     // Bake a clean single-frame rest fallback once in case any animation belongs to a different skeleton (e.g. Bat).
     let rest_offset = data.len() as u32;
@@ -826,7 +830,14 @@ pub fn bake_relaunch_boxes(
         let offset = data.len() as u32;
         data.reserve(nf * stride);
 
+        for cn in clip.curve_names() {
+            if sample_curves.len() < 24 && !sample_curves.iter().any(|x| x == cn) {
+                sample_curves.push(cn.clone());
+            }
+        }
+
         // Check whether the clip carries an explicit guitar/bass or demon/bat visibility curve.
+        // Never use bare substring `"bat"` (matches `"combat"`!) or `"vamp"` (matches vampire morphs on normal clips!).
         let guitar_curve_name: Option<String> = clip
             .curve_names()
             .iter()
@@ -840,7 +851,15 @@ pub fn bake_relaunch_boxes(
             .iter()
             .find(|c| {
                 let l = c.to_ascii_lowercase();
-                l.contains("bat") || l.contains("demon") || l.contains("monster") || l.contains("vamp")
+                l.contains("bat_form")
+                    || l.contains("batform")
+                    || l.contains("demon_form")
+                    || l.contains("demonform")
+                    || l.contains("monster_form")
+                    || l.contains("monsterform")
+                    || l.contains("wings_vis")
+                    || l.contains("bat_vis")
+                    || l.contains("demon_vis")
             })
             .cloned();
 
@@ -885,18 +904,18 @@ pub fn bake_relaunch_boxes(
             };
             active_frames.push((t, is_guitar_active));
 
-            let (fh, fa, fscale) = body_metrics(&wt, &ws);
+            let (fh, fa, _fscale) = body_metrics(&wt, &ws);
             let demon_curve_on =
                 demon_curve_name.as_deref().is_some_and(|cn| clip.curve(cn, t + 1e-6).unwrap_or(0.0) > 0.5);
-            let is_demon = demon_curve_on || is_demon_frame(idle_body_height, idle_arm_span, fh, fa, fscale);
+            let is_demon = demon_curve_on || is_demon_frame(idle_body_height, idle_arm_span, fh, fa);
             demon_frames.push((t, is_demon));
         }
 
-        let g_spans = collapse_spans(&active_frames, length);
+        let g_spans = collapse_spans(&active_frames, length, 0.03);
         if !g_spans.is_empty() {
             guitar_windows.insert(clip_name.clone(), g_spans);
         }
-        let d_spans = collapse_spans(&demon_frames, length);
+        let d_spans = collapse_spans(&demon_frames, length, 0.10);
         if !d_spans.is_empty() {
             demon_windows.insert(clip_name.clone(), d_spans);
         }
@@ -931,6 +950,7 @@ pub fn bake_relaunch_boxes(
         idle_hand_dist,
         idle_body_height,
         idle_arm_span,
+        sample_curves,
     }
 }
 
@@ -979,11 +999,12 @@ fn pack_frame(
         let cu = cz * m_scale + m_z;
         let cd = cy * m_scale;
 
+        let is_capsule = sh.kind != BoxKind::Hit && sh.capsule;
         if sh.kind == BoxKind::Socket {
             out[o] = cf as f32;
             out[o + 1] = cu as f32;
             o += 2;
-        } else if sh.capsule {
+        } else if is_capsule {
             let axis = if sh.bone_space { qrot(q, 0.0, 0.0, 1.0) } else { [0.0, 0.0, 1.0] };
             let rs = sx.abs().min(sy.abs()) * if sh.abs_scale { 1.0 } else { m_scale };
             let h = (sh.half_height * sz.abs() * if sh.abs_scale { 1.0 } else { m_scale } - sh.radius * rs).max(0.0);
@@ -1011,7 +1032,7 @@ fn pack_frame(
     }
 }
 
-fn collapse_spans(frames: &[(f64, bool)], length: f64) -> Vec<(f64, f64)> {
+fn collapse_spans(frames: &[(f64, bool)], length: f64, min_dur: f64) -> Vec<(f64, f64)> {
     let mut spans: Vec<(f64, f64)> = Vec::new();
     let mut cur_start: Option<f64> = None;
     for (i, &(t, on)) in frames.iter().enumerate() {
@@ -1019,7 +1040,7 @@ fn collapse_spans(frames: &[(f64, bool)], length: f64) -> Vec<(f64, f64)> {
             (None, true) => cur_start = Some(t),
             (Some(s), false) => {
                 let end = frames.get(i.saturating_sub(1)).map_or(t, |&(pt, _)| pt);
-                if end - s >= 0.03 {
+                if end - s >= min_dur {
                     spans.push((s, end));
                 }
                 cur_start = None;
@@ -1028,18 +1049,17 @@ fn collapse_spans(frames: &[(f64, bool)], length: f64) -> Vec<(f64, f64)> {
         }
     }
     if let Some(s) = cur_start
-        && length - s >= 0.03
+        && length - s >= min_dur
     {
         spans.push((s, length));
     }
     spans
 }
 
-fn is_demon_frame(idle_height: f64, idle_arm_span: f64, height: f64, arm_span: f64, max_scale: f64) -> bool {
-    let height_stretched = idle_height > 20.0 && height > idle_height * 1.32;
-    let arms_stretched = idle_arm_span > 20.0 && arm_span > idle_arm_span * 1.38;
-    let scaled_up = max_scale > 1.32;
-    height_stretched || arms_stretched || scaled_up
+fn is_demon_frame(idle_height: f64, idle_arm_span: f64, height: f64, arm_span: f64) -> bool {
+    let height_stretched = idle_height > 20.0 && height > idle_height * 1.55;
+    let arms_stretched = idle_arm_span > 20.0 && arm_span > idle_arm_span * 1.60;
+    height_stretched || arms_stretched
 }
 
 fn is_weapon_held(
@@ -1052,10 +1072,10 @@ fn is_weapon_held(
 ) -> bool {
     if idle_scale < 0.15 {
         scale > 0.15
-    } else if idle_hand_dist.is_finite() && idle_hand_dist > 110.0 {
-        // Weapon bone parks far from her hands at idle (e.g. z=286 cm above her head):
-        // show it ONLY when brought down into/near her hands!
-        scale > 0.15 && hand_dist < 95.0
+    } else if idle_hand_dist.is_finite() && idle_hand_dist > 65.0 {
+        // Weapon bone parks away from her hands at idle (e.g. Marceline's `bass3` at z=286 cm, 94.3 cm from wrists):
+        // show it ONLY when pulled into her hands!
+        scale > 0.15 && hand_dist < (idle_hand_dist * 0.62).min(60.0)
     } else {
         scale > 0.15 && z > 20.0 && dist_from_idle > 12.0
     }
@@ -1071,19 +1091,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn demon_frame_detects_stretched_proportions() {
-        assert!(!is_demon_frame(65.0, 55.0, 68.0, 60.0, 1.0));
-        assert!(is_demon_frame(65.0, 55.0, 95.0, 60.0, 1.0));
-        assert!(is_demon_frame(65.0, 55.0, 65.0, 85.0, 1.0));
-        assert!(is_demon_frame(65.0, 55.0, 65.0, 55.0, 1.5));
+    fn demon_frame_detects_stretched_proportions_without_smear_false_positives() {
+        assert!(!is_demon_frame(150.9, 123.9, 195.0, 165.0));
+        assert!(is_demon_frame(150.9, 123.9, 250.0, 130.0));
+        assert!(is_demon_frame(150.9, 123.9, 155.0, 210.0));
     }
 
     #[test]
     fn weapon_held_detects_sky_parked_and_scaled_modes() {
-        // Sky-parked weapon bone (e.g. bass3 at z=286cm, 180cm from wrists at idle):
-        assert!(!is_weapon_held(1.0, 180.0, 1.0, 286.0, 40.0, 170.0));
-        assert!(is_weapon_held(1.0, 180.0, 1.0, 110.0, 175.0, 45.0));
-        assert!(!is_weapon_held(1.0, 180.0, 0.0, 110.0, 175.0, 45.0));
+        // Marceline's `bass3`: parked at z=286 cm, 94.3 cm from wrists at idle!
+        assert!(!is_weapon_held(1.0, 94.3, 1.0, 286.0, 40.0, 92.0));
+        assert!(!is_weapon_held(1.0, 94.3, 1.0, 240.0, 50.0, 72.0));
+        assert!(is_weapon_held(1.0, 94.3, 1.0, 120.0, 165.0, 38.0));
+        assert!(!is_weapon_held(1.0, 94.3, 0.0, 120.0, 165.0, 38.0));
         // Scale-hidden weapon bone at idle:
         assert!(!is_weapon_held(0.0, 10.0, 0.01, 100.0, 50.0, 20.0));
         assert!(is_weapon_held(0.0, 10.0, 1.0, 100.0, 50.0, 20.0));
@@ -1159,11 +1179,24 @@ mod tests {
             ref_skeleton: sk.clone(),
             ..Default::default()
         };
-        let shapes = build_default_shapes(&sk, None, ([0.0; 3], [0.0, 0.0, 50.0]), Vec::new(), &[]);
+        let extra = vec![BakeShapeDef {
+            name: "Shape_UE5Hit_CapsuleGuard".into(),
+            kind: BoxKind::Hit,
+            bone: "Root".into(),
+            tags: vec!["UE5Hit_Test".into()],
+            loc: [40.0, 0.0, 90.0],
+            bone_space: false,
+            radius: 30.0,
+            half_height: 80.0,
+            capsule: true,
+            abs_scale: true,
+        }];
+        let shapes = build_default_shapes(&sk, None, ([0.0; 3], [0.0, 0.0, 50.0]), extra, &[]);
         let baked = bake_relaunch_boxes(&mesh, &IndexMap::new(), &IndexMap::new(), &[], &shapes, 1.0, -90.0, None);
         assert_eq!(baked.data.len(), baked.index.stride as usize);
         assert!(baked.index.shapes.iter().any(|s| s.kind == BoxKind::Hurt));
         assert!(baked.index.shapes.iter().any(|s| s.kind == BoxKind::Hit));
         assert!(baked.index.shapes.iter().any(|s| s.kind == BoxKind::Socket));
+        assert!(baked.index.shapes.iter().filter(|s| s.kind == BoxKind::Hit).all(|s| !s.capsule));
     }
 }
