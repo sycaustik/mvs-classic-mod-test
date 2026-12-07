@@ -94,6 +94,8 @@ struct MontageView {
     /// Optional animation start offset in seconds (`AnimStartTime` on `AnimNotify_SubMeshSpawn_C`) so mid-montage form
     /// swaps sample their clip/montage in lockstep with the owning montage.
     anim_start: f64,
+    /// Lock the spawned mesh's root bone when sampling its clip/montage (`LockRoot` or `HideOwnerBody`).
+    lock_root: bool,
 }
 
 /// Where a component mesh hangs (montageMeshAttach's result): the view bone (None: the model) and the matrix under
@@ -2055,6 +2057,8 @@ fn place_montage_meshes(r: &mut Rec, w: &World, draws: &FighterDraws, meshes: &M
             info.skeleton.is_some().then(|| SocketSkin::new(&info, clips, mesh_clip(clips, data, anim_of(e.anim))));
         let own = own.then_some(matrix);
         let hide_owner_body = spawn.and_then(|p| p.get("HideOwnerBody")).and_then(Value::as_bool).unwrap_or(false);
+        let lock_root =
+            hide_owner_body || spawn.and_then(|p| p.get("LockRoot")).and_then(Value::as_bool).unwrap_or(false);
         let anim_start = spawn.and_then(|p| p.get("AnimStartTime")).and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
         let mut mv = MontageView {
             name: e.mesh,
@@ -2068,6 +2072,7 @@ fn place_montage_meshes(r: &mut Rec, w: &World, draws: &FighterDraws, meshes: &M
             cs: Vec::new(),
             hide_owner_body,
             anim_start,
+            lock_root,
         };
         pose_montage_mesh(&r.view, &mut mv, f64::from(e.age) * STEP, e.looping, clips);
         r.montage.push(mv);
@@ -2081,7 +2086,7 @@ fn place_montage_meshes(r: &mut Rec, w: &World, draws: &FighterDraws, meshes: &M
 fn pose_montage_mesh(view: &CharView, mv: &mut MontageView, age: f64, looped: bool, clips: &mut Clips) {
     if let Some(sk) = &mut mv.skin {
         let t = mv.anim_start + age;
-        if mv.hide_owner_body {
+        if mv.lock_root {
             sk.pose_locked(clips, t, looped, sk.root());
         } else {
             sk.pose_at(clips, t, looped);
@@ -2146,6 +2151,7 @@ pub(crate) fn preview_mesh_add(
     let skin = info.skeleton.is_some().then(|| SocketSkin::new(&info, clips, mesh_clip(clips, &cd.fighter, anim)));
     let own = own.then_some(matrix);
     let hide_owner_body = p.get("HideOwnerBody").and_then(Value::as_bool).unwrap_or(false);
+    let lock_root = hide_owner_body || p.get("LockRoot").and_then(Value::as_bool).unwrap_or(false);
     let anim_start = p.get("AnimStartTime").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
     r.montage.push(MontageView {
         name: mesh,
@@ -2159,6 +2165,7 @@ pub(crate) fn preview_mesh_add(
         cs: Vec::new(),
         hide_owner_body,
         anim_start,
+        lock_root,
     });
     Ok(true)
 }
