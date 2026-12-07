@@ -19,3 +19,9 @@
 Thumbs.db
 .DS_Store
 *.log
+
+# Local exported custom character bundles and live tuning overlays (never committed)
+*.mvschar
+*.tune.json
+*.tune.error.txt
+
