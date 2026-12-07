@@ -556,41 +556,58 @@ pub fn build_default_shapes(
             name: "Hit_BatBody",
             tag: "BatBodyHitBox",
             bone: "Root",
-            loc: [0.0, 0.0, 95.0],
+            loc: [0.0, 0.0, 92.0],
             bone_space: false,
-            radius: 74.0,
+            radius: 62.0,
         },
         HitDef {
             name: "Hit_BatFront",
             tag: "BatFrontHitBox",
             bone: "Root",
-            loc: [80.0, 0.0, 95.0],
+            loc: [76.0, 0.0, 92.0],
             bone_space: false,
-            radius: 72.0,
+            radius: 66.0,
         },
         HitDef {
             name: "Hit_BatUp",
             tag: "BatUpHitBox",
             bone: "Root",
-            loc: [12.0, 0.0, 152.0],
+            loc: [12.0, 0.0, 148.0],
             bone_space: false,
-            radius: 74.0,
+            radius: 66.0,
         },
         HitDef {
             name: "Hit_BatDown",
             tag: "BatDownHitBox",
             bone: "Root",
-            loc: [20.0, 0.0, 44.0],
+            loc: [12.0, 0.0, 38.0],
+            bone_space: false,
+            radius: 58.0,
+        },
+        // Wide, low floor-level ground-pound shockwave for Flying Elbow Drop landing (no tall midair bubble!).
+        HitDef {
+            name: "Hit_BatSlamCenter",
+            tag: "BatSlamHitBox",
+            bone: "Root",
+            loc: [0.0, 0.0, 30.0],
             bone_space: false,
             radius: 74.0,
         },
         HitDef {
-            name: "Hit_BatSlam",
+            name: "Hit_BatSlamRight",
             tag: "BatSlamHitBox",
             bone: "Root",
-            loc: [10.0, 0.0, 42.0],
+            loc: [76.0, 0.0, 26.0],
             bone_space: false,
-            radius: 114.0,
+            radius: 54.0,
+        },
+        HitDef {
+            name: "Hit_BatSlamLeft",
+            tag: "BatSlamHitBox",
+            bone: "Root",
+            loc: [-76.0, 0.0, 26.0],
+            bone_space: false,
+            radius: 54.0,
         },
     ];
     for d in hit_defs {
@@ -1003,7 +1020,9 @@ pub fn bake_relaunch_boxes(
         let Ok(mut clip) = AnimClip::new(bytes, clip_path) else { continue };
         let length = clip.length.max(0.05);
         let rate_scale = clip.rate_scale;
-        let root_motion = clip.root_motion;
+        // Relaunch moves are driven by MoveCommand / LaunchSelf notifies rather than baked root-bone translation;
+        // enabling root_motion on clips with a zero root track zeroes body.vx every tick and cancels air lunges.
+        let root_motion = false;
 
         // Only run full FK baking for clips whose skeleton matches the primary body skeleton (>= 80% bone match).
         let Some((sk_ref, sk_map)) = skel_maps.get(&clip.skeleton.to_ascii_lowercase()) else {

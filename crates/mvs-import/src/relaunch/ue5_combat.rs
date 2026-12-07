@@ -949,18 +949,25 @@ pub fn build_hitframe_notify(
         hp_frames = hp_frames.clamp(3, 5);
         vacuum = Some(Ue5Vacuum { socket: "VacuumFront".into(), offset: (0.0, 0.0), duration: 0.18, strength: 0.92 });
     } else if slot.is_multi_hit_linker {
-        // Non-final hits of multi-hit attacks (Ground Neutral Stake Spin Hits 1-2, Ground Down Chop Hit 1, Rock Out
-        // Hit 1) pull cleanly into the follow-up hit instead of launching out of range!
-        base_kb = base_kb.min(140.0);
-        kb_scaling = kb_scaling.min(0.20);
-        if ml.contains("attack_down") {
-            kb_dir = (0.55, 0.83);
+        // Non-final hits of multi-hit attacks (Ground Neutral Stake Spin, Rock Out) pull tightly into the follow-up
+        // hit instead of knocking opponents out of range!
+        if ml.contains("attack_neutral") {
+            base_kb = base_kb.min(70.0);
+            kb_scaling = kb_scaling.min(0.08);
+            kb_dir = (0.94, 0.12);
+            hitstun_mult = hitstun_mult.max(2.15);
+            hp_frames = hp_frames.clamp(3, 4);
+            vacuum =
+                Some(Ue5Vacuum { socket: "VacuumFront".into(), offset: (0.0, 0.0), duration: 0.26, strength: 0.96 });
         } else {
-            kb_dir = (0.94, 0.14);
+            base_kb = base_kb.min(140.0);
+            kb_scaling = kb_scaling.min(0.20);
+            kb_dir = if ml.contains("attack_down") { (0.55, 0.83) } else { (0.94, 0.14) };
+            hitstun_mult = hitstun_mult.max(1.90);
+            hp_frames = hp_frames.clamp(3, 5);
+            vacuum =
+                Some(Ue5Vacuum { socket: "VacuumFront".into(), offset: (0.0, 0.0), duration: 0.20, strength: 0.94 });
         }
-        hitstun_mult = hitstun_mult.max(1.90);
-        hp_frames = hp_frames.clamp(3, 5);
-        vacuum = Some(Ue5Vacuum { socket: "VacuumFront".into(), offset: (0.0, 0.0), duration: 0.20, strength: 0.94 });
     }
 
     let mut p = DataProps::new();
@@ -1002,11 +1009,12 @@ pub fn build_hitframe_notify(
         p.insert("VacuumInfo".into(), DataValue::Obj(vp));
     }
 
+    let dur = if slot.is_multi_hit_linker { hb.dur.max(0.10) } else { hb.dur };
     Notify {
         cls: "AnimNotify_Hitframe_C".into(),
         inst: None,
         t: hb.t,
-        dur: hb.dur,
+        dur,
         state: true,
         tick: NotifyTick::Queued,
         track: 1,

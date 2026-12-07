@@ -222,6 +222,7 @@ struct BaseVfxPalette {
     slash: Option<String>,
     hit_big: Option<String>,
     hit_normal: Option<String>,
+    music_note: Option<String>,
 }
 
 #[derive(Default)]
@@ -716,7 +717,7 @@ pub fn install_relaunch_character(
     }
     let _ = writeln!(
         log,
-        "\n--- SUBMESHES, WEAPONS, FORMS & BOXES ---\n  mesh_scale:      {:.3}\n  vfx_palette:     tornado={:?} trail={:?} charge={:?} bat_smoke={:?} shockwave={:?} impact={:?} slash={:?} hit_big={:?} hit_norm={:?}\n  registered subs: {:?}\n  hidden at idle:  {:?}\n  guitar bone:     {:?} (idle_pos={:.1?}, idle_scale={:.3}, idle_hand_dist={:.1}, active_clips={})\n  guitar clips:    {:?}\n  demon/bat form:  bat={:?} wings={:?} bat_anims({}): {:?}\n  demon detected:  idle_h={:.1} idle_arm={:.1} demon_clips({}): {:?}\n  prop curves:     wings={} stake1={} stake2={} speaker={}\n  anim curves:     {:?}\n  projectiles:     stake={:?} amp={:?}\n  baked BoxIndex:  shapes={} anims={} collider_sets={} hb_keys={:?}\n  sample colliders: {:?}",
+        "\n--- SUBMESHES, WEAPONS, FORMS & BOXES ---\n  mesh_scale:      {:.3}\n  vfx_palette:     tornado={:?} trail={:?} charge={:?} bat_smoke={:?} shockwave={:?} impact={:?} slash={:?} hit_big={:?} hit_norm={:?} music={:?}\n  registered subs: {:?}\n  hidden at idle:  {:?}\n  guitar bone:     {:?} (idle_pos={:.1?}, idle_scale={:.3}, idle_hand_dist={:.1}, active_clips={})\n  guitar clips:    {:?}\n  demon/bat form:  bat={:?} wings={:?} bat_anims({}): {:?}\n  demon detected:  idle_h={:.1} idle_arm={:.1} demon_clips({}): {:?}\n  prop curves:     wings={} stake1={} stake2={} speaker={}\n  anim curves:     {:?}\n  projectiles:     stake={:?} amp={:?}\n  baked BoxIndex:  shapes={} anims={} collider_sets={} hb_keys={:?}\n  sample colliders: {:?}",
         summary.mesh_scale,
         vfx_palette.tornado,
         vfx_palette.trail,
@@ -727,6 +728,7 @@ pub fn install_relaunch_character(
         vfx_palette.slash,
         vfx_palette.hit_big,
         vfx_palette.hit_normal,
+        vfx_palette.music_note,
         char_data.fighter.skin.sub_meshes.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
         char_data.def.sub_hidden,
         summary.guitar_bone,
@@ -886,6 +888,10 @@ fn discover_base_vfx_palette(store_dir: &Path, base_manifest: &mvs_store::Manife
             &["hitimpact_big", "rageimpact"],
         ),
         hit_normal: pick(&["PS_HitImpact_Directional", "PS_HitImpact01", "PS_HitImpact_TEMPLATE"], &["hitimpact"]),
+        music_note: pick(
+            &["PS_C023_SingNote", "PS_C023A_PianoNoteScroll", "PS_C023_Sing", "PS_C019_SPF_RingAura"],
+            &["singnote", "pianonote", "ringaura"],
+        ),
     }
 }
 
@@ -2204,6 +2210,19 @@ fn patch_char_data(
     summary.stake_mesh = Some(stake_mesh_short.clone());
     summary.amp_mesh = Some(amp_mesh_short.clone());
 
+    // Register native Comp_HoldCharge so Stake Throw saves charge across jump/dodge cancels (`0.60s` full pack
+    // matches Stake Throw's `0.66s` charge window so holding to the end banks 100% `AtMaxCharge`).
+    let mut charge_row = DataProps::new();
+    charge_row.insert("Key".into(), DataValue::Num(0.0));
+    charge_row.insert("Value".into(), DataValue::Num(0.60));
+    let mut hc_props = DataProps::new();
+    hc_props.insert("ChargePack".into(), DataValue::Arr(vec![DataValue::Obj(charge_row)]));
+    hc_props.insert("ChargeMultiplier".into(), DataValue::Num(1.0));
+    cd.fighter.components.pawn.insert(
+        "Comp_HoldCharge_GEN_VARIABLE".into(),
+        Component { ty: "Comp_HoldCharge_C".into(), p: DataValue::Obj(hc_props), socket: None },
+    );
+
     // Register CustomProjectileA_C (Stake Throw: PCA-aligned ~115 cm wooden stake + subtle smoke trail, aims down velocity!)
     // and CustomProjectileB_C (Dark Wind Tornado: real swirling Tornado ParticleSystem VFX, no speaker box!).
     let actor_defs = cd.fighter.actors.get_or_insert_with(IndexMap::new);
@@ -2761,6 +2780,92 @@ fn patch_char_data(
             slot: None,
         }
     };
+    let make_flying_mode_notify = |t: f64, dur: f64| -> Notify {
+        Notify {
+            cls: "AnimNotify_SetFlyingMoveMode_C".into(),
+            inst: None,
+            t,
+            dur: dur.max(0.05),
+            state: true,
+            tick: NotifyTick::Queued,
+            track: 3,
+            p: DataProps::new(),
+            seq: None,
+            slot: None,
+        }
+    };
+    let make_movement_stop_notify = |t: f64, dur: f64| -> Notify {
+        Notify {
+            cls: "AnimNotify_MovementStopAnim_C".into(),
+            inst: None,
+            t,
+            dur: dur.max(0.05),
+            state: true,
+            tick: NotifyTick::Queued,
+            track: 4,
+            p: DataProps::new(),
+            seq: None,
+            slot: None,
+        }
+    };
+    let make_camera_shake_notify = |t: f64, shake_cls: &str| -> Notify {
+        let mut p = DataProps::new();
+        p.insert("CameraShake".into(), DataValue::Str(shake_cls.to_owned()));
+        Notify {
+            cls: "AnimNotify_CameraShake_C".into(),
+            inst: None,
+            t,
+            dur: 0.05,
+            state: true,
+            tick: NotifyTick::Queued,
+            track: 8,
+            p,
+            seq: None,
+            slot: None,
+        }
+    };
+    let make_cond_section_jump_notify = |t: f64, dur: f64, single: bool, cond: &str, section: &str| -> Notify {
+        let mut p = DataProps::new();
+        p.insert("Conditions".into(), DataValue::Arr(vec![DataValue::Str(cond.to_owned())]));
+        p.insert("JumpToSection".into(), DataValue::Str(section.to_owned()));
+        Notify {
+            cls: if single {
+                "AnimNotify_ConditionSectionJumpSingleCheck_C".into()
+            } else {
+                "AnimNotify_ConditionSectionJump_C".into()
+            },
+            inst: None,
+            t,
+            dur: dur.max(0.04),
+            state: true,
+            tick: NotifyTick::Queued,
+            track: 5,
+            p,
+            seq: None,
+            slot: None,
+        }
+    };
+    let make_hold_charge_notify = |t: f64, dur: f64, clear: bool, max_dmg: f64, max_kb: f64| -> Notify {
+        let mut p = DataProps::new();
+        p.insert("ChargeNumber".into(), DataValue::Num(0.0));
+        if clear {
+            p.insert("ClearCharge".into(), DataValue::Bool(true));
+            p.insert("MaxDamageMultiplier".into(), DataValue::Num(max_dmg));
+            p.insert("MaxKnockBackMultiplier".into(), DataValue::Num(max_kb));
+        }
+        Notify {
+            cls: "AnimNotify_HoldChargeSet_C".into(),
+            inst: None,
+            t,
+            dur: dur.max(0.04),
+            state: true,
+            tick: NotifyTick::Queued,
+            track: 5,
+            p,
+            seq: None,
+            slot: None,
+        }
+    };
     let make_launch_notify = |t: f64, dur: f64, vy_fwd: f64, vz_up: f64, charge_mult: f64| -> Notify {
         let mut v = DataProps::new();
         v.insert("X".into(), DataValue::Num(0.0));
@@ -2928,11 +3033,17 @@ fn patch_char_data(
                     || src_low.contains("combo2")
                     || src_low.contains("combo3")));
 
-        // Stitch verified Relaunch multi-phase special clips directly so long multi-section UE5 montages (3.15s–3.33s)
-        // play their full Intro -> Loop -> Hit / Grab -> Slap / Bat Flap / Stake Throw cleanly without getting chopped!
+        // Stitch verified Relaunch multi-phase clips directly so Intro -> Dive -> Land, Stance Swap + Bass Loop,
+        // Charge + Release Rock Out, Build-up + Throw Stake Throw, and Ground Down Axe Slam play full animations!
         let mut stitched_special = false;
         let mut forced_len: Option<f64> = None;
+        let mut down_dive_t = 0.34_f64;
+        let mut down_land_t = 1.28_f64;
+        let mut custom_charge_window: Option<(f64, f64, f64)> = None; // (charge_t, release_t, pressed_btn)
+
         if is_down_special {
+            // Authentic 3-section Flying Elbow Drop: Default (Intro) -> Dive (2x Loop, ConditionSectionJump on
+            // PlayerOnGroundCondition_C -> Land) -> Land (full heavy Impact & grounded recovery)!
             let intro = if is_air_slot {
                 find_valid_clip(&["_attack_special_air_down_intro", "_attack_special_down_intro"])
             } else {
@@ -2941,30 +3052,34 @@ fn patch_char_data(
             let loop_c = find_valid_clip(&["_attack_special_down_loop"]);
             let hit_c = find_valid_clip(&["_attack_special_down_hit"]);
             if let (Some((ic, il)), Some((lc, ll)), Some((hc, hl))) = (intro, loop_c, hit_c) {
-                if is_air_slot {
-                    usable_segs =
-                        vec![make_seg(ic, 0.0, 0.28, il), make_seg(lc, 0.28, 0.34, ll), make_seg(hc, 0.62, 0.36, hl)];
-                    forced_len = Some(0.98);
-                } else {
-                    usable_segs =
-                        vec![make_seg(ic, 0.0, 0.38, il), make_seg(lc, 0.38, 0.32, ll), make_seg(hc, 0.70, 0.38, hl)];
-                    forced_len = Some(1.08);
-                }
-                raw_len = forced_len.unwrap();
+                down_dive_t = if is_air_slot { 0.28 } else { 0.34 };
+                let loop_dur = 0.47;
+                down_land_t = down_dive_t + loop_dur * 2.0;
+                let land_dur = 0.60;
+                let total_len = down_land_t + land_dur;
+                usable_segs = vec![
+                    make_seg(ic, 0.0, down_dive_t, il),
+                    make_seg(lc.clone(), down_dive_t, loop_dur, ll),
+                    make_seg(lc, down_dive_t + loop_dur, loop_dur, ll),
+                    make_seg(hc, down_land_t, land_dur, hl),
+                ];
+                forced_len = Some(total_len);
+                raw_len = total_len;
                 stitched_special = true;
             }
         } else if is_side_special && is_air_slot {
             let intro = find_valid_clip(&["_attack_air_special_forward_intro"]);
             let hit_c = find_valid_clip(&["_attack_air_special_forward_hit"]);
             if let (Some((ic, il)), Some((hc, hl))) = (intro, hit_c) {
-                usable_segs = vec![make_seg(ic, 0.0, 0.44, il), make_seg(hc, 0.44, 0.54, hl)];
-                forced_len = Some(0.98);
-                raw_len = 0.98;
+                usable_segs = vec![make_seg(ic, 0.0, 0.46, il), make_seg(hc, 0.46, 0.66, hl)];
+                forced_len = Some(1.12);
+                raw_len = 1.12;
                 stitched_special = true;
             }
         } else if is_side_special && !is_air_slot {
+            // Keep Dark Wind's exact wing-flap timing + let the ending transform-back animation finish smoothly!
             if let Some((fc, fl)) = find_valid_clip(&["_attack_special_forward"]) {
-                let len = fl.clamp(0.84, 1.04);
+                let len = fl.clamp(1.16, 1.40);
                 usable_segs = vec![make_seg(fc, 0.0, len, fl)];
                 forced_len = Some(len);
                 raw_len = len;
@@ -2977,65 +3092,173 @@ fn patch_char_data(
                 find_valid_clip(&["_attack_special_up", "_attack_air_special_up"])
             };
             if let Some((uc, ul)) = clip {
-                let len = ul.clamp(0.74, 0.88);
+                let len = ul.clamp(0.84, 1.02);
                 usable_segs = vec![make_seg(uc, 0.0, len, ul)];
                 forced_len = Some(len);
                 raw_len = len;
                 stitched_special = true;
             }
+        } else if is_gnd_neutral_special {
+            // Ground Neutral Special ("Stance Swap"): Intro + 2x Bass Stance Loop so the player has plenty of
+            // comfortable stance hold time (~1.45s) to pick Forward / Up / Down Bass Finisher!
+            let intro = find_valid_clip(&["_attack_special_neutral_intro", "_attack_special_forward_intro"]);
+            let loop_c = find_valid_clip(&["_attack_special_forward_loop"]);
+            if let (Some((ic, il)), Some((lc, ll))) = (intro, loop_c) {
+                usable_segs = vec![
+                    make_seg(ic, 0.0, 0.44, il),
+                    make_seg(lc.clone(), 0.44, 0.64, ll),
+                    make_seg(lc, 1.08, 0.64, ll),
+                ];
+                forced_len = Some(1.72);
+                raw_len = 1.72;
+                stitched_special = true;
+            } else {
+                forced_len = Some(1.60);
+                raw_len = 1.60;
+            }
+        } else if is_rock_out {
+            // Air Neutral Attack ("Rock Out!"): Chargeable move playing BOTH real Charge + full Release clips!
+            let chg = find_valid_clip(&["_attack_air_special_neutral_charge"]);
+            let rel = find_valid_clip(&["_attack_air_special_neutral_release"]);
+            if let (Some((cc, cl)), Some((rc, rl))) = (chg, rel) {
+                let chg_end = 0.68;
+                let rel_dur = rl.clamp(0.88, 1.06);
+                let total_len = chg_end + rel_dur;
+                usable_segs = vec![make_seg(cc, 0.0, chg_end, cl), make_seg(rc, chg_end, rel_dur, rl)];
+                forced_len = Some(total_len);
+                raw_len = total_len;
+                stitched_special = true;
+                custom_charge_window = Some((0.08, chg_end, 0.0));
+            } else {
+                custom_charge_window = Some((0.08, 0.46, 0.0));
+            }
         } else if is_stake_throw {
-            // Play the actual Stake Throw animation (not the long Store/Charge windup!) cleanly in 0.74s.
-            let target_len = 0.74;
-            if let Some((tc, tl)) = find_valid_clip(&[
+            // Air Neutral Special ("Stake Throw"): Build-up/Charge animation (0.00..0.72) + crisp Throw & short
+            // follow-through animation (0.72..1.26) with saveable charge via Comp_HoldCharge!
+            let charge_end = 0.72;
+            let throw_dur = 0.54;
+            let total_len = charge_end + throw_dur;
+            let buildup_clip = find_valid_clip(&[
+                "_attack_air_neutral_charge",
+                "_attack_air_neutral_intro",
+                "_attack_air_neutral_store",
+            ])
+            .or_else(|| {
+                usable_segs.first().map(|s| {
+                    let cl = anim_len_by_name.get(s.anim.as_str()).copied().unwrap_or(0.72).max(0.1);
+                    (s.anim.clone(), cl)
+                })
+            })
+            .or_else(|| find_valid_clip(&["_attack_air_neutral_store_grounded"]));
+            let throw_seg_opt = find_valid_clip(&[
                 "_attack_air_neutral_throw",
                 "_attack_air_neutral_release",
                 "_attack_air_neutral_fire",
                 "_stake_throw",
-            ]) {
-                usable_segs = vec![make_seg(tc, 0.0, target_len, tl)];
-            } else if usable_segs.len() > 1 {
-                let throw_seg = usable_segs
-                    .iter()
-                    .rev()
-                    .find(|s| {
-                        let l = s.anim.to_ascii_lowercase();
-                        l.contains("throw") || l.contains("release") || l.contains("fire")
-                    })
-                    .or_else(|| {
-                        usable_segs.iter().rev().find(|s| {
+            ])
+            .map(|(tc, tl)| make_seg(tc, charge_end, throw_dur, tl))
+            .or_else(|| {
+                if usable_segs.len() > 1 {
+                    let s = usable_segs
+                        .iter()
+                        .rev()
+                        .find(|s| {
                             let l = s.anim.to_ascii_lowercase();
-                            !l.contains("store") && !l.contains("charge") && !l.contains("loop")
+                            l.contains("throw") || l.contains("release") || l.contains("fire")
                         })
-                    })
-                    .unwrap_or_else(|| usable_segs.last().expect("non-empty"));
-                let clen = anim_len_by_name.get(throw_seg.anim.as_str()).copied().unwrap_or(0.74).max(0.1);
-                usable_segs = vec![make_seg(throw_seg.anim.clone(), 0.0, target_len, clen)];
-            } else {
-                let mut seg = usable_segs[0].clone();
-                let clen = anim_len_by_name.get(seg.anim.as_str()).copied().unwrap_or(seg.a1).max(0.1);
-                let throw_t = src
-                    .combat
-                    .spawns
-                    .first()
-                    .map(|sp| sp.t)
-                    .or_else(|| src.combat.hitboxes.first().map(|h| h.t))
-                    .unwrap_or(0.0);
-                let start_off = if throw_t > 0.25 { (throw_t - 0.14).clamp(0.0, (clen - 0.25).max(0.0)) } else { 0.0 };
-                let rem = (clen - start_off).max(0.1);
-                let rate = (rem / target_len).clamp(0.75, 2.2);
-                seg.start = 0.0;
-                seg.a0 = start_off;
-                seg.a1 = (start_off + target_len * rate).min(clen).max(start_off + 0.05);
-                seg.rate = rate;
-                seg.loops = 1.0;
-                usable_segs = vec![seg];
+                        .or_else(|| {
+                            usable_segs.iter().rev().find(|s| {
+                                let l = s.anim.to_ascii_lowercase();
+                                !l.contains("store") && !l.contains("charge") && !l.contains("loop")
+                            })
+                        })
+                        .unwrap_or_else(|| usable_segs.last().expect("non-empty"));
+                    let cl = anim_len_by_name.get(s.anim.as_str()).copied().unwrap_or(0.60).max(0.1);
+                    Some(make_seg(s.anim.clone(), charge_end, throw_dur, cl))
+                } else {
+                    let mut seg = usable_segs[0].clone();
+                    let clen = anim_len_by_name.get(seg.anim.as_str()).copied().unwrap_or(seg.a1).max(0.1);
+                    let throw_t = src
+                        .combat
+                        .spawns
+                        .first()
+                        .map(|sp| sp.t)
+                        .or_else(|| src.combat.hitboxes.first().map(|h| h.t))
+                        .unwrap_or(clen * 0.35);
+                    let start_off =
+                        if throw_t > 0.20 { (throw_t - 0.12).clamp(0.0, (clen - 0.25).max(0.0)) } else { 0.0 };
+                    let rem = (clen - start_off).max(0.1);
+                    let rate = (rem / throw_dur).clamp(0.85, 2.2);
+                    seg.start = charge_end;
+                    seg.a0 = start_off;
+                    seg.a1 = (start_off + throw_dur * rate).min(clen).max(start_off + 0.05);
+                    seg.rate = rate;
+                    seg.loops = 1.0;
+                    Some(seg)
+                }
+            });
+            if let (Some((bc, bl)), Some(tseg)) = (buildup_clip, throw_seg_opt) {
+                let mut bseg = make_seg(bc, 0.0, charge_end, bl);
+                // If single clip is reused for build-up, hold the first windup slice during Charge.
+                if usable_segs.len() == 1 && bseg.anim == tseg.anim && tseg.a0 > 0.15 {
+                    bseg.a0 = 0.0;
+                    bseg.a1 = tseg.a0;
+                    bseg.rate = (tseg.a0 / charge_end).clamp(0.35, 1.5);
+                }
+                usable_segs = vec![bseg, tseg];
+                forced_len = Some(total_len);
+                raw_len = total_len;
+                stitched_special = true;
+                custom_charge_window = Some((0.06, charge_end, 1.0));
             }
-            forced_len = Some(target_len);
-            raw_len = target_len;
+        } else if is_gnd_down_atk {
+            // Ground Down Attack -> Chargeable Overhead Axe Down Slam using the 2nd slam animation of C031_Attack_Down!
+            let charge_end = 0.52;
+            let release_dur = 0.76;
+            let total_len = charge_end + release_dur;
+            let base_seg = if usable_segs.len() >= 2 { &usable_segs[1] } else { &usable_segs[0] };
+            let clen = anim_len_by_name.get(base_seg.anim.as_str()).copied().unwrap_or(base_seg.a1).max(0.5);
+            let slam_start = if usable_segs.len() >= 2 {
+                base_seg.a0.clamp(0.0, (clen - 0.55).max(0.0))
+            } else if src.combat.hitboxes.len() >= 2 {
+                let h0_end = src.combat.hitboxes[0].t + src.combat.hitboxes[0].dur;
+                (src.combat.hitboxes[1].t - 0.30).max(h0_end + 0.02).clamp(0.20, (clen - 0.55).max(0.20))
+            } else if let Some(h0) = src.combat.hitboxes.first() {
+                let h0_end = h0.t + h0.dur;
+                (h0_end + 0.04).max(clen * 0.20).clamp(0.32, (clen - 0.65).max(0.32))
+            } else {
+                (clen * 0.22).clamp(0.32, (clen - 0.55).max(0.32))
+            };
+            let slam_peak = (slam_start + 0.22).min((clen - 0.35).max(slam_start + 0.06));
+            let windup_span = (slam_peak - slam_start).max(0.06);
+            let windup_seg = Segment {
+                anim: base_seg.anim.clone(),
+                anim_type: "AnimSequence".into(),
+                start: 0.0,
+                a0: slam_start,
+                a1: slam_peak,
+                rate: (windup_span / charge_end).clamp(0.25, 1.2),
+                loops: 1.0,
+            };
+            let rem_span = (clen - slam_peak).max(0.15);
+            let slam_rate = (rem_span.min(1.05) / release_dur).clamp(0.85, 1.65);
+            let slam_seg = Segment {
+                anim: base_seg.anim.clone(),
+                anim_type: "AnimSequence".into(),
+                start: charge_end,
+                a0: slam_peak,
+                a1: (slam_peak + release_dur * slam_rate).min(clen).max(slam_peak + 0.08),
+                rate: slam_rate,
+                loops: 1.0,
+            };
+            usable_segs = vec![windup_seg, slam_seg];
+            forced_len = Some(total_len);
+            raw_len = total_len;
             stitched_special = true;
+            custom_charge_window = Some((0.10, charge_end, 0.0));
         }
 
-        // Compute the true active combat end time so multi-second UE5 recovery tails don't trap the fighter!
+        // Compute the true active combat end time while preserving smooth follow-through recovery tails!
         let first_hit_t = if stitched_special {
             f64::INFINITY
         } else {
@@ -3056,34 +3279,32 @@ fn patch_char_data(
         }
         let mut new_len = if let Some(fl) = forced_len {
             fl
-        } else if is_rock_out {
-            // Crisp Air Neutral Attack ("Rock Out!") with tight endlag and hit-cancel.
-            let target = if last_active_end > 0.08 { last_active_end + 0.16 } else { 0.78 };
-            target.clamp(0.55, 0.82).min(raw_len)
-        } else if is_gnd_neutral_special {
-            0.78
         } else if is_jab_step && base_slot_hint.combo_step == 1 {
-            // 2-hit "Slash and Rock" Hit 1 (Axe Swipe): snappy linker into Step 2.
-            let target = if last_active_end > 0.08 { last_active_end + 0.16 } else { 0.56 };
-            target.clamp(0.46, 0.58).min(raw_len)
+            // 2-hit "Slash and Rock" Hit 1: keep smooth return-to-idle follow-through (cancelable early via
+            // MovementStopAnim + BranchWindow so standing still never snaps back!).
+            let target = if last_active_end > 0.08 { last_active_end + 0.48 } else { 0.92 };
+            target.clamp(0.76, 0.98).min(raw_len)
         } else if is_jab_step && base_slot_hint.combo_step >= 2 {
-            // 2-hit "Slash and Rock" Hit 2 (Bass Strum Finisher).
-            let target = if last_active_end > 0.08 { last_active_end + 0.18 } else { 0.68 };
-            target.clamp(0.56, 0.70).min(raw_len)
-        } else if is_attack_slot && last_active_end > 0.05 && raw_len > last_active_end + 0.28 {
-            // Snappy Open Beta endlag (~11 frames past last active hitbox) for crisp aerials & ground normals.
-            (last_active_end + 0.18).clamp(0.40, raw_len)
-        } else if is_attack_slot && last_active_end <= 0.05 && raw_len > 1.10 {
-            0.90
+            // 2-hit "Slash and Rock" Hit 2: full smooth Bass Strum follow-through (cancelable early!).
+            let target = if last_active_end > 0.08 { last_active_end + 0.56 } else { 1.12 };
+            target.clamp(0.88, 1.18).min(raw_len)
+        } else if is_gnd_neutral_atk {
+            // Ground Neutral Stake Spin: keep the full spin-out & stake-stow ending animation (cancelable early!).
+            raw_len.clamp(1.30, 1.85).min(raw_len)
+        } else if is_attack_slot && last_active_end > 0.05 && raw_len > last_active_end + 0.50 {
+            // Preserve smooth visual follow-through (~0.38s past last active hitbox) while recovery cancel opens early.
+            (last_active_end + 0.38).clamp(0.55, raw_len)
+        } else if is_attack_slot && last_active_end <= 0.05 && raw_len > 1.25 {
+            1.05
         } else {
             raw_len
         };
         if is_up_special {
-            new_len = new_len.min(0.90);
-        } else if is_down_special {
-            new_len = new_len.min(if is_air_slot { 1.00 } else { 1.10 });
-        } else if is_side_special {
-            new_len = new_len.min(1.06);
+            new_len = new_len.min(1.05);
+        } else if is_side_special && !is_air_slot {
+            new_len = new_len.min(1.42);
+        } else if is_side_special && is_air_slot {
+            new_len = new_len.min(1.18);
         }
 
         // Detect exact UE5 curve-driven visibility windows AFTER stitching `usable_segs`!
@@ -3109,22 +3330,25 @@ fn patch_char_data(
         let scale = new_len / old_len;
         mtg.length = new_len;
         mtg.rate_scale = if stitched_special { 1.0 } else { src.rate_scale };
+        // Smooth blend-out back to idle/run/fall so finished attacks never snap instantaneously!
+        if is_attack_slot {
+            mtg.blend_out = mtg.blend_out.max(0.20);
+            mtg.blend_out_trigger_time = -1.0;
+        }
 
         // Replace ALL donor slots (e.g. Shaggy's split KickGround/KickAir tracks) with a single DefaultSlot so
         // MontagePlayer::slot_for never falls back to an unpatched secondary donor track!
         mtg.slots =
             vec![Slot { slot: "DefaultSlot".into(), segments: usable_segs, empty_segments: None, additive: None }];
 
-        // NEVER put a Charge section jump on ANY Special, Jab 1-2, Ground Down Attack, Rock Out, or Stake Throw!
-        // Only genuinely chargeable normals (Ground Up, Ground Neutral Stake Spin, Air Forward) wire Charge -> Release.
-        let has_ue5_charge = !is_jab_step
-            && !is_special_slot
-            && !is_gnd_down_atk
-            && !is_rock_out
-            && !is_stake_throw
-            && (!src.combat.charges.is_empty()
-                || src.sections.iter().any(|s| s.name.to_ascii_lowercase().contains("charge"))
-                || src_low.contains("charge"));
+        // Chargeable moves: Ground Neutral Stake Spin, Ground Up, Ground Down Axe Smash, Air Forward, Air Neutral
+        // Rock Out!, and Air Neutral Special Stake Throw (with charge saving!).
+        let has_ue5_charge = custom_charge_window.is_some()
+            || (!is_jab_step
+                && !is_special_slot
+                && (!src.combat.charges.is_empty()
+                    || src.sections.iter().any(|s| s.name.to_ascii_lowercase().contains("charge"))
+                    || src_low.contains("charge")));
 
         // Strip donor-specific notifies, old hitframes, old submesh/spawner notifies, and stale charge/section-jump
         // notifies (we re-emit clean early-release + dodge-cancelable charges below whenever `has_ue5_charge` is true).
@@ -3137,33 +3361,50 @@ fn patch_char_data(
                 && !nl.contains("activatespawned")
                 && !nl.contains("chargingattack")
                 && !nl.contains("chargeholdui")
+                && !nl.contains("holdchargeset")
                 && !nl.contains("sectionjump")
                 && !nl.contains("buttonhold")
                 && !nl.contains("buttonpressed")
         });
-        // CRITICAL: Strip donor Shaggy abort notifies on Specials:
-        // - MovementStopAnim / CrouchStopAnim on ALL specials (prevents holding a direction from aborting Stance Swap
-        //   or Bat specials);
-        // - OffGroundStopAnim / AerialAttack / StopWalkOffEdge on leaping/flying Bat specials so leaving the floor on
-        //   Ground Up/Down/Side Special or landing on Air Down Special NEVER aborts the montage mid-move!
-        if is_special_slot {
-            let strip_air_gnd = is_up_special || is_down_special || is_side_special;
+        // Strip stale donor MovementStopAnim on attack slots (we emit crisp, accurately-timed recovery
+        // MovementStopAnim below after the active hit!) and strip donor Shaggy abort notifies on Specials.
+        if is_attack_slot {
             mtg.notifies.retain(|n| {
                 let nl = n.cls.to_ascii_lowercase();
-                !nl.contains("movementstopanim")
-                    && !nl.contains("crouchstopanim")
-                    && (!strip_air_gnd
-                        || (!nl.contains("offgroundstopanim")
-                            && !nl.contains("aerialattack")
-                            && !nl.contains("stopwalkoffedge")))
+                !nl.contains("movementstopanim") && !nl.contains("crouchstopanim")
             });
         }
-        // Always replace donor Shaggy movement/gravity notifies whenever UE5 provided moves OR on ANY Marceline
-        // Up/Down/Side/Air-Neutral Special so our guaranteed physics always drive the move!
-        if !src.combat.moves.is_empty() || is_up_special || is_down_special || is_side_special || is_stake_throw {
+        if is_special_slot {
+            let strip_air_gnd = is_up_special || is_down_special || is_side_special || is_stake_throw;
             mtg.notifies.retain(|n| {
                 let nl = n.cls.to_ascii_lowercase();
-                !nl.contains("movecommand") && !nl.contains("launchself") && !nl.contains("setgravity")
+                !strip_air_gnd
+                    || (!nl.contains("offgroundstopanim")
+                        && !nl.contains("aerialattack")
+                        && !nl.contains("stopwalkoffedge")
+                        && !nl.contains("groundattack"))
+            });
+        }
+        // Always replace ALL donor movement/gravity/friction/air-control/flying-mode notifies on stitched specials
+        // (or whenever UE5 provided moves) so donor Shaggy physics NEVER suppress Bat movement!
+        if !src.combat.moves.is_empty()
+            || is_up_special
+            || is_down_special
+            || is_side_special
+            || is_stake_throw
+            || is_gnd_down_atk
+            || is_rock_out
+        {
+            mtg.notifies.retain(|n| {
+                let nl = n.cls.to_ascii_lowercase();
+                !nl.contains("movecommand")
+                    && !nl.contains("launchself")
+                    && !nl.contains("setgravity")
+                    && !nl.contains("setgroundfriction")
+                    && !nl.contains("setaircontrol")
+                    && !nl.contains("setflyingmovemode")
+                    && !nl.contains("blockfastfall")
+                    && !nl.contains("retainvelocity")
             });
         }
         for n in &mut mtg.notifies {
@@ -3173,23 +3414,59 @@ fn patch_char_data(
             }
         }
 
-        // Wire clean Montage Sections + early-release & dodge-cancelable Charge window!
+        // Wire clean Montage Sections + early-release & dodge/jump-cancelable Charge window (or 3-section Dive->Land)!
         let mut charge_release_t: Option<f64> = None;
-        if has_ue5_charge && is_attack_slot && new_len > 0.30 {
+        if is_down_special && stitched_special {
+            // 3-section Flying Elbow Drop: Default (Intro) -> Dive (ConditionSectionJump on ground -> Land) -> Land!
+            mtg.sections = vec![
+                Section { name: "Default".into(), next: Some("Dive".into()), t: 0.0 },
+                Section { name: "Dive".into(), next: Some("Land".into()), t: down_dive_t },
+                Section { name: "Land".into(), next: None, t: down_land_t },
+            ];
+            let jump_start = if is_air_slot { down_dive_t + 0.02 } else { down_dive_t + 0.08 };
+            mtg.notifies.push(make_cond_section_jump_notify(
+                jump_start,
+                (down_land_t - jump_start).max(0.10),
+                false,
+                "PlayerOnGroundCondition_C",
+                "Land",
+            ));
+        } else if has_ue5_charge && is_attack_slot && new_len > 0.30 {
             let ue_chg = src.combat.charges.first();
-            let charge_t = ue_chg
-                .map(|c| c.t)
-                .or_else(|| src.sections.iter().find(|s| s.name.to_ascii_lowercase().contains("charge")).map(|s| s.t))
-                .unwrap_or(0.06)
-                .clamp(0.03, (new_len - 0.24).max(0.03));
-            let release_t = if first_hit_t.is_finite() && first_hit_t > charge_t + 0.10 {
-                // Always land strictly BEFORE `first_hit_t` so tapping never skips Hit 1!
-                (first_hit_t - 0.05).clamp(charge_t + 0.08, (new_len - 0.14).max(charge_t + 0.08))
+            let (charge_t, release_t, pressed_btn) = if let Some((ct, rt, pb)) = custom_charge_window {
+                (ct, rt, pb)
             } else {
-                let dur = ue_chg.map_or(0.28, |c| c.dur).clamp(0.12, 0.50);
-                (charge_t + dur).clamp(charge_t + 0.08, (new_len - 0.14).max(charge_t + 0.08))
+                let ct = ue_chg
+                    .map(|c| c.t)
+                    .or_else(|| {
+                        src.sections.iter().find(|s| s.name.to_ascii_lowercase().contains("charge")).map(|s| s.t)
+                    })
+                    .unwrap_or(0.06)
+                    .clamp(0.03, (new_len - 0.24).max(0.03));
+                let rt = if first_hit_t.is_finite() && first_hit_t > ct + 0.10 {
+                    // Always land strictly BEFORE `first_hit_t` so tapping never skips Hit 1!
+                    (first_hit_t - 0.05).clamp(ct + 0.08, (new_len - 0.14).max(ct + 0.08))
+                } else {
+                    let dur = ue_chg.map_or(0.28, |c| c.dur).clamp(0.12, 0.50);
+                    (ct + dur).clamp(ct + 0.08, (new_len - 0.14).max(ct + 0.08))
+                };
+                (ct, rt, if is_special_slot { 1.0 } else { 0.0 })
             };
             let charge_dur = (release_t - charge_t).max(0.08);
+            let max_dmg = if is_stake_throw {
+                1.55
+            } else if is_gnd_down_atk || is_rock_out {
+                1.45
+            } else {
+                ue_chg.map_or(1.40, |c| c.dmg_mult)
+            };
+            let max_kb = if is_stake_throw {
+                1.45
+            } else if is_gnd_down_atk || is_rock_out {
+                1.40
+            } else {
+                ue_chg.map_or(1.35, |c| c.kb_mult)
+            };
 
             // Guarantee Default -> Charge -> Release (non-looping!) so releasing the button at ANY moment
             // calls `release_charge` -> `jump_to_section("Release")` and swings immediately!
@@ -3199,12 +3476,28 @@ fn patch_char_data(
                 Section { name: "Release".into(), next: None, t: release_t },
             ];
 
+            // Stake Throw charge-saving via native Comp_HoldCharge:
+            // - At Default (t=0.02): if a full charge was already saved earlier, jump straight to Release!
+            // - During Charge: record elapsed charge into Comp_HoldCharge (saved on jump/dodge cancel!).
+            // - At Release: apply + consume saved Comp_HoldCharge!
+            if is_stake_throw {
+                mtg.notifies.push(make_cond_section_jump_notify(
+                    0.02,
+                    0.04,
+                    true,
+                    "C023A_HoldChargeFull_Condition_C",
+                    "Release",
+                ));
+                mtg.notifies.push(make_hold_charge_notify(charge_t, charge_dur, false, max_dmg, max_kb));
+                mtg.notifies.push(make_hold_charge_notify(release_t + 0.01, 0.06, true, max_dmg, max_kb));
+            }
+
             let mut cp = DataProps::new();
-            cp.insert("PressedButton".into(), DataValue::Num(0.0));
+            cp.insert("PressedButton".into(), DataValue::Num(pressed_btn));
             cp.insert("OnlyEndOnNotifyEnd".into(), DataValue::Bool(false));
             cp.insert("MontageSectionOveride".into(), DataValue::Str("Release".into()));
-            cp.insert("MaxDamageMultiplier".into(), DataValue::Num(ue_chg.map_or(1.4, |c| c.dmg_mult)));
-            cp.insert("MaxKnockBackMultiplier".into(), DataValue::Num(ue_chg.map_or(1.35, |c| c.kb_mult)));
+            cp.insert("MaxDamageMultiplier".into(), DataValue::Num(max_dmg));
+            cp.insert("MaxKnockBackMultiplier".into(), DataValue::Num(max_kb));
             cp.insert("MaxBuffStackMultiplier".into(), DataValue::Num(1.0));
             cp.insert("ModifyMontageWithChargeMultiplier".into(), DataValue::Bool(false));
             mtg.notifies.push(Notify {
@@ -3248,11 +3541,14 @@ fn patch_char_data(
                 ));
             }
 
-            // Allow dodge-canceling out of any charge just like original 2023 MultiVersus!
+            // Allow dodge-canceling (and jump-canceling on Stake Throw to save charge!) out of Charge!
             if let Some(ebg) = if is_air_slot { &air_evade_bg } else { &gnd_evade_bg } {
                 let mut bp = DataProps::new();
                 bp.insert("BranchGroups".into(), DataValue::Arr(vec![DataValue::Str(ebg.clone())]));
                 bp.insert("CanBranchToEvade".into(), DataValue::Bool(true));
+                if is_stake_throw {
+                    bp.insert("CanBranchToJump".into(), DataValue::Bool(true));
+                }
                 bp.insert("Immediate".into(), DataValue::Bool(true));
                 mtg.notifies.push(Notify {
                     cls: "AnimNotify_BranchWindow_C".into(),
@@ -3280,13 +3576,10 @@ fn patch_char_data(
         let mut first_hit_summary = String::new();
         let mut actual_first_hit = f64::INFINITY;
         let mut actual_last_hit_end = 0.0_f64;
-        let mut hit0_end = f64::INFINITY;
-        let mut hit1_start: Option<f64> = None;
 
         let mut push_hit = |notifies: &mut Vec<Notify>, n: Notify, col_cnt: usize| {
             if hit_count == 0 {
                 actual_first_hit = n.t;
-                hit0_end = n.t + n.dur;
                 let d = n.p.get("Damage").and_then(DataValue::as_f64).unwrap_or(0.0);
                 let b = n.p.get("BaseKnockBack").and_then(DataValue::as_f64).unwrap_or(0.0);
                 let s = n.p.get("KnockBackScaling").and_then(DataValue::as_f64).unwrap_or(0.0);
@@ -3303,8 +3596,6 @@ fn patch_char_data(
                         .and_then(DataValue::as_f64)
                         .unwrap_or(0.0);
                 first_hit_summary = format!(" dmg={d:.1} kb={b:.0}/{s:.1} dir=({dx:.2},{dy:.2}) col={col_cnt}");
-            } else if hit_count == 1 {
-                hit1_start = Some(n.t);
             }
             actual_last_hit_end = actual_last_hit_end.max(n.t + n.dur);
             notifies.push(n);
@@ -3317,7 +3608,7 @@ fn patch_char_data(
                 let grab_hit = make_custom_hit(
                     new_len,
                     0.08,
-                    0.32,
+                    0.34,
                     3.5,
                     85.0,
                     0.1,
@@ -3328,14 +3619,14 @@ fn patch_char_data(
                     Some(Ue5Vacuum {
                         socket: "BatVacuumFront".into(),
                         offset: (0.0, 0.0),
-                        duration: 0.32,
+                        duration: 0.34,
                         strength: 0.98,
                     }),
                     vfx.hit_normal.as_deref(),
                 );
                 let slap_hit = make_custom_hit(
                     new_len,
-                    0.46,
+                    0.48,
                     0.20,
                     10.0,
                     1850.0,
@@ -3350,65 +3641,45 @@ fn patch_char_data(
                 push_hit(&mut mtg.notifies, grab_hit, 2);
                 push_hit(&mut mtg.notifies, slap_hit, 2);
             } else if is_down_special {
-                // "Flying Elbow Drop": 3-hit full combo on Root-anchored Bat hitboxes!
-                // Hit 1 (Starter leap/hop scoop) -> Hit 2 (Elbow dive linker) -> Hit 3 (Killer Ground Slam)!
-                let (start_t, start_dur, dive_t, dive_dur, slam_t) =
-                    if is_air_slot { (0.06, 0.20, 0.28, 0.32, 0.60) } else { (0.06, 0.28, 0.38, 0.30, 0.68) };
-                let starter_hit = make_custom_hit(
-                    new_len,
-                    start_t,
-                    start_dur,
-                    3.5,
-                    120.0,
-                    0.15,
-                    (0.18, 0.98),
-                    3,
-                    2.10,
-                    &["BatBodyHitBox", "BatUpHitBox"],
-                    Some(Ue5Vacuum {
-                        socket: "BatVacuumUp".into(),
-                        offset: (0.0, 0.0),
-                        duration: 0.26,
-                        strength: 0.95,
-                    }),
-                    vfx.hit_normal.as_deref(),
-                );
+                // Authentic "Flying Elbow Drop":
+                // - Dive section (`down_dive_t..down_land_t`): tight diving elbow hitbox on BatDownHitBox + BatBodyHitBox
+                //   that drags hit enemies straight down into the ground impact!
+                // - Land section (`down_land_t..`): wide, flat floor-level shockwave (`BatSlamHitBox`) on floor contact!
                 let dive_hit = make_custom_hit(
                     new_len,
-                    dive_t,
-                    dive_dur,
-                    4.5,
-                    160.0,
-                    0.20,
-                    (0.15, -0.98),
-                    4,
-                    2.20,
+                    down_dive_t + 0.02,
+                    (down_land_t - down_dive_t - 0.04).max(0.20),
+                    5.5,
+                    220.0,
+                    0.25,
+                    (0.20, -0.98),
+                    5,
+                    1.90,
                     &["BatDownHitBox", "BatBodyHitBox"],
                     Some(Ue5Vacuum {
                         socket: "BatVacuumDown".into(),
                         offset: (0.0, 0.0),
-                        duration: 0.28,
-                        strength: 0.96,
+                        duration: 0.24,
+                        strength: 0.92,
                     }),
                     vfx.hit_normal.as_deref(),
                 );
                 let slam_hit = make_custom_hit(
                     new_len,
-                    slam_t,
-                    0.18,
-                    11.0,
-                    1950.0,
-                    21.5,
-                    (0.60, 0.80),
-                    11,
-                    1.25,
-                    &["BatSlamHitBox", "BatDownHitBox", "BatBodyHitBox"],
+                    down_land_t + 0.01,
+                    0.16,
+                    10.5,
+                    1750.0,
+                    18.5,
+                    (0.58, 0.81),
+                    10,
+                    1.20,
+                    &["BatSlamHitBox", "BatDownHitBox"],
                     None,
                     vfx.hit_big.as_deref(),
                 );
-                push_hit(&mut mtg.notifies, starter_hit, 2);
                 push_hit(&mut mtg.notifies, dive_hit, 2);
-                push_hit(&mut mtg.notifies, slam_hit, 3);
+                push_hit(&mut mtg.notifies, slam_hit, 4);
             } else if is_side_special && !is_air_slot {
                 // "Dark Wind": Root-anchored Bat wing flap + delayed Tornado projectile (spawned at wing flap).
                 let flap = make_custom_hit(
@@ -3468,7 +3739,7 @@ fn patch_char_data(
                 let hook = make_custom_hit(
                     new_len,
                     0.16,
-                    0.22,
+                    0.24,
                     5.0,
                     180.0,
                     0.25,
@@ -3485,17 +3756,116 @@ fn patch_char_data(
                     vfx.hit_normal.as_deref(),
                 );
                 push_hit(&mut mtg.notifies, hook, 3);
+            } else if is_gnd_down_atk {
+                // Chargeable Overhead Axe Down Slam smash attack!
+                let rel_t = charge_release_t.unwrap_or(0.52);
+                let smash = make_custom_hit(
+                    new_len,
+                    rel_t + 0.05,
+                    0.18,
+                    9.5,
+                    1650.0,
+                    17.5,
+                    (0.72, 0.69),
+                    10,
+                    1.15,
+                    &["GuitarHitBox", "DownSweepHitBox", "WideSpinHitBox"],
+                    None,
+                    vfx.hit_big.as_deref(),
+                );
+                push_hit(&mut mtg.notifies, smash, 3);
+                mtg.notifies.push(make_camera_shake_notify(rel_t + 0.07, "CameraShakeMedium_C"));
+            } else if is_rock_out {
+                // Chargeable Air Neutral Attack ("Rock Out!"): full Release double Bass Shockwave!
+                let rel_t = charge_release_t.unwrap_or(0.68);
+                let hit1 = make_custom_hit(
+                    new_len,
+                    rel_t + 0.06,
+                    0.14,
+                    4.0,
+                    120.0,
+                    0.15,
+                    (0.88, 0.47),
+                    4,
+                    2.00,
+                    &["GuitarHitBox", "WideSpinHitBox", "BodyHitBox"],
+                    Some(Ue5Vacuum {
+                        socket: "VacuumFront".into(),
+                        offset: (0.0, 0.0),
+                        duration: 0.22,
+                        strength: 0.94,
+                    }),
+                    vfx.hit_normal.as_deref(),
+                );
+                let hit2 = make_custom_hit(
+                    new_len,
+                    rel_t + 0.22,
+                    0.20,
+                    8.5,
+                    1550.0,
+                    16.0,
+                    (0.78, 0.62),
+                    8,
+                    1.15,
+                    &["GuitarHitBox", "WideSpinHitBox", "FrontSweepHitBox", "BodyHitBox"],
+                    None,
+                    vfx.hit_big.as_deref(),
+                );
+                push_hit(&mut mtg.notifies, hit1, 3);
+                push_hit(&mut mtg.notifies, hit2, 4);
             } else if is_stake_throw {
                 // "Stake Throw": damage comes cleanly from the 3 diagonal downward Stake projectiles below!
+            } else if is_gnd_neutral_atk && src.combat.hitboxes.len() <= 1 {
+                // Ground Neutral ("Stake Spin"): guarantee TWO cleanly connecting spin hits matching both spins
+                // of Marceline's animation even when UE5 decoded only 1 HitFrame!
+                let t1 = if let Some(rt) = charge_release_t {
+                    (rt + 0.05).min((new_len - 0.36).max(0.10))
+                } else {
+                    src.combat.hitboxes.first().map_or(0.18, |h| h.t).clamp(0.10, (new_len - 0.36).max(0.10))
+                };
+                let t2 = (t1 + 0.20).min((new_len - 0.18).max(t1 + 0.12));
+                let hit1 = make_custom_hit(
+                    new_len,
+                    t1,
+                    0.15,
+                    4.5,
+                    60.0,
+                    0.08,
+                    (0.94, 0.34),
+                    4,
+                    2.25,
+                    &["WideSpinHitBox", "FrontSweepHitBox", "BodyHitBox"],
+                    Some(Ue5Vacuum {
+                        socket: "VacuumFront".into(),
+                        offset: (0.0, 0.0),
+                        duration: 0.26,
+                        strength: 0.96,
+                    }),
+                    vfx.hit_normal.as_deref(),
+                );
+                let hit2 = make_custom_hit(
+                    new_len,
+                    t2,
+                    0.18,
+                    8.5,
+                    1550.0,
+                    16.5,
+                    (0.86, 0.51),
+                    8,
+                    1.15,
+                    &["WideSpinHitBox", "FrontSweepHitBox", "BodyHitBox"],
+                    None,
+                    vfx.hit_big.as_deref(),
+                );
+                push_hit(&mut mtg.notifies, hit1, 3);
+                push_hit(&mut mtg.notifies, hit2, 3);
             } else if !src.combat.hitboxes.is_empty() {
                 let ue5_n = src.combat.hitboxes.len();
                 for (hi, hb) in src.combat.hitboxes.iter().enumerate() {
                     let mut hint = base_slot_hint;
-                    // Multi-hit normals (Ground Neutral Stake Spin, Ground Down Chop Chop, Air Neutral Rock Out):
-                    // non-final hits link cleanly into the finisher hit!
+                    // Multi-hit Ground Neutral Stake Spin: all non-final hits link tightly into the finisher!
                     hint.is_multi_hit_linker =
-                        ((!is_air_slot && !is_special_slot && (is_gnd_neutral_atk || is_gnd_down_atk)) || is_rock_out)
-                            && (hi + 1 < ue5_n);
+                        !is_air_slot && !is_special_slot && is_gnd_neutral_atk && (hi + 1 < ue5_n);
                     let mut n = build_hitframe_notify(&src.asset_name, hi, hb, uses_guitar, hint, &mut unused_shapes);
                     n.t = n.t.clamp(0.0, (new_len - 0.04).max(0.0));
                     n.dur = n.dur.clamp(0.04, (new_len - n.t).max(0.04));
@@ -3509,8 +3879,7 @@ fn patch_char_data(
             }
         }
 
-        // 2. Emit Movement Physics! On Marceline's Specials, emit single unambiguous MoveCommand + SetGravity notifies
-        //    (no conflicting LaunchSelf overwrite!) so Bat flight/grab/dive and Stake Throw recoil always execute!
+        // 2. Emit Movement Physics!
         let mut move_count = 0usize;
         if is_up_special {
             // "To the Skies": Crisp ~600 cm upward Bat rise on BOTH ground AND air!
@@ -3518,32 +3887,56 @@ fn patch_char_data(
             mtg.notifies.push(make_move_cmd_notify(0.05, 0.36, 120.0, 560.0, false));
             move_count += 2;
         } else if is_down_special {
-            // "Flying Elbow Drop": Ground leap (440 cm) -> fast crash dive (-920 cm); Air Bat hop -> crash (-960 cm)!
+            // "Flying Elbow Drop": Ground leap / Air stall -> fast continuous angled Elbow Dive until floor contact
+            // -> dead-stop Ground Impact + CameraShakeLarge_C on Land!
             if is_air_slot {
-                mtg.notifies.push(make_gravity_notify(0.02, 0.26, 0.10));
-                mtg.notifies.push(make_move_cmd_notify(0.04, 0.22, 20.0, 110.0, false));
-                mtg.notifies.push(make_move_cmd_notify(0.28, 0.34, 160.0, -960.0, true));
-                move_count += 3;
+                mtg.notifies.push(make_gravity_notify(0.02, down_dive_t - 0.02, 0.08));
+                mtg.notifies.push(make_move_cmd_notify(0.03, 0.22, 18.0, 75.0, false));
+                mtg.notifies.push(make_move_cmd_notify(
+                    down_dive_t + 0.01,
+                    (down_land_t - down_dive_t - 0.01).max(0.30),
+                    260.0,
+                    -2100.0,
+                    false,
+                ));
             } else {
-                mtg.notifies.push(make_gravity_notify(0.02, 0.36, 0.80));
-                mtg.notifies.push(make_move_cmd_notify(0.04, 0.32, 90.0, 440.0, false));
-                mtg.notifies.push(make_move_cmd_notify(0.38, 0.32, 150.0, -920.0, true));
-                move_count += 3;
+                mtg.notifies.push(make_gravity_notify(0.02, down_dive_t - 0.02, 0.90));
+                mtg.notifies.push(make_move_cmd_notify(0.04, 0.28, 85.0, 360.0, false));
+                mtg.notifies.push(make_move_cmd_notify(
+                    down_dive_t + 0.01,
+                    (down_land_t - down_dive_t - 0.01).max(0.30),
+                    240.0,
+                    -1950.0,
+                    false,
+                ));
             }
+            // Plant Marceline solidly on the ground on Land impact (non-zero dx ensures apply_impulse runs!).
+            mtg.notifies.push(make_move_cmd_notify(down_land_t, 0.06, 1.0, 0.0, true));
+            mtg.notifies.push(make_camera_shake_notify(down_land_t + 0.01, "CameraShakeLarge_C"));
+            move_count += 4;
         } else if is_side_special && !is_air_slot {
             // "Dark Wind": Smooth forward Bat glide into the wing-flap Tornado launch!
             mtg.notifies.push(make_move_cmd_notify(0.14, 0.34, 280.0, 0.0, true));
             move_count += 1;
         } else if is_side_special && is_air_slot {
-            // "Grab and Slap": Fast horizontal Bat carry (680 cm, zero gravity drop) dragging opponent into Bat Slap!
-            mtg.notifies.push(make_gravity_notify(0.02, 0.56, 0.04));
+            // "Grab and Slap": SetFlyingMoveMode + MoveCommand guarantees constant horizontal Bat carry whether
+            // triggered from standstill jump OR dash-jump (zero falling_lateral friction or gravity drop!).
+            mtg.notifies.push(make_flying_mode_notify(0.04, 0.44));
             mtg.notifies.push(make_move_cmd_notify(0.06, 0.40, 680.0, 0.0, true));
             move_count += 2;
         } else if is_stake_throw {
-            // "Stake Throw": Slight upward-back midair recoil pop as 3 diagonal stakes fan out!
-            mtg.notifies.push(make_gravity_notify(0.04, 0.34, 0.55));
-            mtg.notifies.push(make_launch_notify(0.14, 0.05, -140.0, 580.0, 1.0));
+            // "Stake Throw": Slight upward-back midair recoil pop right as the stakes release!
+            let rel_t = charge_release_t.unwrap_or(0.72);
+            mtg.notifies.push(make_gravity_notify(rel_t, 0.30, 0.55));
+            mtg.notifies.push(make_launch_notify(rel_t + 0.06, 0.05, -120.0, 520.0, 1.0));
             move_count += 2;
+        } else if is_gnd_down_atk || is_rock_out {
+            // Clean stationary Ground Down Smash & Air Neutral Rock Out (slight low gravity during Air Charge).
+            if is_rock_out {
+                let rel_t = charge_release_t.unwrap_or(0.68);
+                mtg.notifies.push(make_gravity_notify(0.04, (rel_t + 0.32 - 0.04).max(0.20), 0.70));
+                move_count += 1;
+            }
         } else {
             for mv in &src.combat.moves {
                 let mut n = build_move_notify(mv);
@@ -3554,30 +3947,63 @@ fn patch_char_data(
             }
         }
 
-        // 3. Re-align AnimNotify_BranchWindow_C to crisp 2023 Open Beta combo, jump-cancel, hit-cancel & recovery!
+        // 3. Re-align AnimNotify_BranchWindow_C + AnimNotify_MovementStopAnim_C for crisp cancelable recovery with
+        //    silky-smooth full follow-through animations when idle!
         let f_hit = if actual_first_hit.is_finite() { actual_first_hit } else { (new_len * 0.20).min(0.25) };
         let l_hit = if actual_last_hit_end > 0.05 { actual_last_hit_end } else { (new_len * 0.50).min(0.65) };
         if is_attack_slot {
             // On 2-hit Ground Side Attack ("Slash and Rock") and Ground Neutral Special ("Stance Swap"), drop stale
             // donor combo `Branches` windows so we emit clean, exact Marceline combo / Bass Finisher routes below!
-            if is_jab_step || is_gnd_neutral_special {
+            if is_jab_step
+                || is_gnd_neutral_special
+                || is_down_special
+                || is_stake_throw
+                || is_gnd_down_atk
+                || is_rock_out
+            {
                 mtg.notifies.retain(|n| {
                     !(n.cls == "AnimNotify_BranchWindow_C"
                         && n.p.get("Branches").and_then(DataValue::as_arr).is_some_and(|a| !a.is_empty()))
                 });
             }
 
-            let ue5_cancel = if stitched_special {
-                None
+            let recovery_t = if is_down_special {
+                // Real heavy ground-pound landing weight (~0.34s after Land impact before standing up / canceling!).
+                (down_land_t + 0.34).min((new_len - 0.08).max(down_land_t + 0.10))
+            } else if is_stake_throw {
+                let rel_t = charge_release_t.unwrap_or(0.72);
+                (rel_t + 0.26).min((new_len - 0.08).max(rel_t + 0.16))
+            } else if is_rock_out {
+                let rel_t = charge_release_t.unwrap_or(0.68);
+                (rel_t + 0.50).min((new_len - 0.10).max(rel_t + 0.24))
+            } else if is_gnd_down_atk {
+                let rel_t = charge_release_t.unwrap_or(0.52);
+                (rel_t + 0.32).min((new_len - 0.08).max(rel_t + 0.18))
+            } else if is_gnd_neutral_special {
+                // Keep Stance Swap active for directional Bass Finishers; normal attack recovery only at tail.
+                (new_len - 0.26).max(0.45)
+            } else if is_side_special {
+                0.76_f64.min((new_len - 0.10).max(0.45))
+            } else if is_jab_step && base_slot_hint.combo_step == 1 {
+                (l_hit + 0.08).clamp(0.36, (new_len - 0.12).max(0.36))
+            } else if is_jab_step && base_slot_hint.combo_step >= 2 {
+                (l_hit + 0.10).clamp(0.46, (new_len - 0.12).max(0.46))
+            } else if is_gnd_neutral_atk {
+                (l_hit + 0.10).clamp(0.42, (new_len - 0.12).max(0.42))
             } else {
-                let c = src
-                    .combat
-                    .branches
-                    .iter()
-                    .filter(|b| b.t >= f_hit + 0.02 && b.t < new_len - 0.04)
-                    .map(|b| b.t)
-                    .fold(f64::INFINITY, f64::min);
-                c.is_finite().then_some(c)
+                let ue5_cancel = if stitched_special {
+                    None
+                } else {
+                    let c = src
+                        .combat
+                        .branches
+                        .iter()
+                        .filter(|b| b.t >= f_hit + 0.02 && b.t < new_len - 0.04)
+                        .map(|b| b.t)
+                        .fold(f64::INFINITY, f64::min);
+                    c.is_finite().then_some(c)
+                };
+                ue5_cancel.unwrap_or(l_hit + 0.06).clamp(0.10, (new_len - 0.06).max(0.10))
             };
 
             let mut has_recovery_cancel = false;
@@ -3585,29 +4011,29 @@ fn patch_char_data(
                 if n.cls != "AnimNotify_BranchWindow_C" {
                     continue;
                 }
-                // Preserve the charge dodge-cancel window we just emitted at track 4 before `f_hit`.
-                if has_charge_wired && n.t + n.dur <= f_hit + 0.02 {
+                // Preserve the charge dodge/jump-cancel window we just emitted at track 4 before `release_t`.
+                if let Some(rt) = charge_release_t
+                    && n.t + n.dur <= rt + 0.02
+                {
                     continue;
                 }
                 let is_combo = n.p.get("Branches").and_then(DataValue::as_arr).is_some_and(|a| !a.is_empty());
                 let has_groups = n.p.get("BranchGroups").and_then(DataValue::as_arr).is_some_and(|a| !a.is_empty());
                 if is_combo {
-                    let t0 =
-                        ue5_cancel.unwrap_or((l_hit - 0.03).max(f_hit + 0.04)).clamp(0.06, (new_len - 0.06).max(0.06));
+                    let t0 = (l_hit - 0.03).max(f_hit + 0.04).clamp(0.06, (new_len - 0.06).max(0.06));
                     n.t = t0;
                     n.dur = (new_len - t0).max(0.05);
                 } else if has_groups {
                     has_recovery_cancel = true;
-                    let t0 = ue5_cancel.unwrap_or(l_hit + 0.05).clamp(0.08, (new_len - 0.06).max(0.08));
-                    n.t = t0;
-                    n.dur = (new_len - t0).max(0.05);
+                    n.t = recovery_t;
+                    n.dur = (new_len - recovery_t).max(0.05);
                     n.p.insert("CanBranchToJump".into(), DataValue::Bool(true));
                     n.p.insert("CanBranchToEvade".into(), DataValue::Bool(true));
                     n.p.insert("Immediate".into(), DataValue::Bool(true));
                 }
             }
 
-            // Ground Side Attack ("Slash and Rock") Step 1 -> Step 2: buffered + immediate combo chain!
+            // Ground Side Attack ("Slash and Rock") Step 1 -> Step 2: buffered + immediate optional combo chain!
             if is_jab_step
                 && base_slot_hint.combo_step == 1
                 && let Some(ref step2_mtg) = jab_step2_montage
@@ -3624,7 +4050,8 @@ fn patch_char_data(
                 ] {
                     rows.push(make_branch_row(step2_mtg, "EActionButton::AB_HeavyAttack", dir, rot));
                 }
-                let split_t = (f_hit + 0.05).clamp(0.14, (new_len - 0.10).max(0.14));
+                let split_t = (f_hit + 0.05).clamp(0.14, (new_len - 0.14).max(0.14));
+                let imm_end = (split_t + 0.38).min(new_len);
                 let mut buf_p = DataProps::new();
                 buf_p.insert("Branches".into(), DataValue::Arr(rows.clone()));
                 buf_p.insert("Immediate".into(), DataValue::Bool(false));
@@ -3647,7 +4074,7 @@ fn patch_char_data(
                     cls: "AnimNotify_BranchWindow_C".into(),
                     inst: None,
                     t: split_t,
-                    dur: (new_len - split_t).max(0.08),
+                    dur: (imm_end - split_t).max(0.08),
                     state: true,
                     tick: NotifyTick::Queued,
                     track: 4,
@@ -3697,8 +4124,8 @@ fn patch_char_data(
                 mtg.notifies.push(Notify {
                     cls: "AnimNotify_BranchWindow_C".into(),
                     inst: None,
-                    t: 0.20,
-                    dur: (new_len - 0.20).max(0.12),
+                    t: 0.22,
+                    dur: (new_len - 0.22).max(0.20),
                     state: true,
                     tick: NotifyTick::Queued,
                     track: 4,
@@ -3708,30 +4135,10 @@ fn patch_char_data(
                 });
             }
 
-            // Ground Down Attack ("Chop, Chop!"): jump- & dodge-cancelable right after Hit 1!
-            if is_gnd_down_atk {
-                let jc_t = if hit0_end.is_finite() { hit0_end } else { 0.22 }.clamp(0.08, (new_len - 0.06).max(0.08));
-                let mut jp = DataProps::new();
-                jp.insert("CanBranchToJump".into(), DataValue::Bool(true));
-                jp.insert("CanBranchToEvade".into(), DataValue::Bool(true));
-                jp.insert("Immediate".into(), DataValue::Bool(true));
-                mtg.notifies.push(Notify {
-                    cls: "AnimNotify_BranchWindow_C".into(),
-                    inst: None,
-                    t: jc_t,
-                    dur: (new_len - jc_t).max(0.06),
-                    state: true,
-                    tick: NotifyTick::Queued,
-                    track: 4,
-                    p: jp,
-                    seq: None,
-                    slot: None,
-                });
-            }
             // Air Neutral Attack ("Rock Out!"): cancelable on hit into Jump / Air Dodge / Aerials via
             // CurrentAttackHitCondition_C (checks `montage_hit` directly on the first press!).
             if is_rock_out {
-                let hc_t = (f_hit + 0.03).clamp(0.08, (new_len - 0.06).max(0.08));
+                let hc_t = (f_hit + 0.04).clamp(0.10, (new_len - 0.08).max(0.10));
                 let mut hp = DataProps::new();
                 hp.insert(
                     "BranchWindowConditions".into(),
@@ -3756,8 +4163,8 @@ fn patch_char_data(
                     slot: None,
                 });
             }
+
             if !has_recovery_cancel && let Some(ref bg) = default_branch_group {
-                let t0 = ue5_cancel.unwrap_or(l_hit + 0.06).clamp(0.10, (new_len - 0.06).max(0.10));
                 let mut bp = DataProps::new();
                 bp.insert("BranchGroups".into(), DataValue::Arr(vec![DataValue::Str(bg.clone())]));
                 bp.insert("CanBranchToJump".into(), DataValue::Bool(true));
@@ -3766,8 +4173,8 @@ fn patch_char_data(
                 mtg.notifies.push(Notify {
                     cls: "AnimNotify_BranchWindow_C".into(),
                     inst: None,
-                    t: t0,
-                    dur: (new_len - t0).max(0.05),
+                    t: recovery_t,
+                    dur: (new_len - recovery_t).max(0.05),
                     state: true,
                     tick: NotifyTick::Queued,
                     track: 4,
@@ -3775,6 +4182,12 @@ fn patch_char_data(
                     seq: None,
                     slot: None,
                 });
+            }
+
+            // Emit AnimNotify_MovementStopAnim_C on the recovery tail so moving/dashing cancels cleanly right after
+            // active frames while standing still lets the full follow-through animation blend smoothly back to idle!
+            if !is_gnd_neutral_special && new_len > recovery_t + 0.04 {
+                mtg.notifies.push(make_movement_stop_notify(recovery_t, new_len - recovery_t));
             }
         }
 
@@ -3822,14 +4235,16 @@ fn patch_char_data(
                 || is_side_special
                 || src_low.contains("_b_")
                 || src_low.contains("demon"));
-        let effective_demon_spans: Vec<(f64, f64)> =
-            if !d_spans.is_empty() && !is_gnd_neutral_special && !is_stake_throw {
-                d_spans
-            } else if fallback_demon {
-                vec![(0.0, (new_len - 0.06).clamp(0.20, new_len.max(0.05)))]
-            } else {
-                Vec::new()
-            };
+        let effective_demon_spans: Vec<(f64, f64)> = if is_down_special && stitched_special {
+            // Stay Demon Bat cleanly through Intro -> Dive -> Ground Slam, shifting back during stand-up!
+            vec![(0.0, (new_len - 0.18).max(down_land_t + 0.30))]
+        } else if !d_spans.is_empty() && !is_gnd_neutral_special && !is_stake_throw {
+            d_spans
+        } else if fallback_demon {
+            vec![(0.0, (new_len - 0.12).clamp(0.20, new_len.max(0.05)))]
+        } else {
+            Vec::new()
+        };
         let emit_spawned_layer = |notifies: &mut Vec<Notify>,
                                   mesh_short: &str,
                                   anim_name: &str,
@@ -3873,12 +4288,13 @@ fn patch_char_data(
             }
             demon_spawned = true;
         }
-        let effective_wings_spans: Vec<(f64, f64)> =
-            if !w_spans.is_empty() && !is_gnd_neutral_special && !is_stake_throw {
-                w_spans
-            } else {
-                effective_demon_spans.clone()
-            };
+        let effective_wings_spans: Vec<(f64, f64)> = if is_down_special && stitched_special {
+            effective_demon_spans.clone()
+        } else if !w_spans.is_empty() && !is_gnd_neutral_special && !is_stake_throw {
+            w_spans
+        } else {
+            effective_demon_spans.clone()
+        };
         if !effective_wings_spans.is_empty()
             && let Some(ref wmesh) = wings_mesh_short
         {
@@ -3892,36 +4308,55 @@ fn patch_char_data(
                 emit_spawned_layer(&mut mtg.notifies, wmesh, wanim, loop_w, overlaps_demon, ws, wdur);
             }
         }
-        if !s1_spans.is_empty()
+        // Held Stakes: guarantee BOTH stakes stay visible across the full Ground Neutral Stake Spin (even if one UE5
+        // prop curve was short/missing) and throughout Stake Throw's build-up until the 3rd stake leaves!
+        let stake_rel_end = charge_release_t.unwrap_or(0.72) + 0.20;
+        let gnd_stake_end = (l_hit + 0.22).clamp(0.45, (new_len - 0.14).max(0.45));
+        let eff_s1_spans: Vec<(f64, f64)> = if is_gnd_neutral_atk {
+            vec![(0.0, gnd_stake_end)]
+        } else if is_stake_throw {
+            vec![(0.0, stake_rel_end.min((new_len - 0.04).max(0.10)))]
+        } else {
+            s1_spans.clone()
+        };
+        let eff_s2_spans: Vec<(f64, f64)> = if is_gnd_neutral_atk {
+            vec![(0.0, gnd_stake_end)]
+        } else if is_stake_throw {
+            vec![(0.0, stake_rel_end.min((new_len - 0.04).max(0.10)))]
+        } else {
+            s2_spans.clone()
+        };
+        if !eff_s1_spans.is_empty()
             && let Some(ref st1) = stake1_mesh_short
         {
-            for &(ss, sdur) in &s1_spans {
-                let dur = if is_stake_throw { (0.30 - ss).max(0.08) } else { sdur };
-                emit_spawned_layer(&mut mtg.notifies, st1, mname.as_str(), false, false, ss, dur);
+            for &(ss, sdur) in &eff_s1_spans {
+                emit_spawned_layer(&mut mtg.notifies, st1, mname.as_str(), false, false, ss, sdur);
             }
         }
-        if !s2_spans.is_empty()
+        if !eff_s2_spans.is_empty()
             && let Some(ref st2) = stake2_mesh_short
+            && stake1_mesh_short.as_deref() != Some(st2.as_str())
         {
-            for &(ss, sdur) in &s2_spans {
-                let dur = if is_stake_throw { (0.30 - ss).max(0.08) } else { sdur };
-                emit_spawned_layer(&mut mtg.notifies, st2, mname.as_str(), false, false, ss, dur);
+            for &(ss, sdur) in &eff_s2_spans {
+                emit_spawned_layer(&mut mtg.notifies, st2, mname.as_str(), false, false, ss, sdur);
             }
         }
 
         // 6. Wire exact official projectile spawns:
-        //    - Air Neutral Special ("Stake Throw"): 3 diagonal downward PCA-aligned Wooden Stakes (-35°, -45°, -55°).
+        //    - Air Neutral Special ("Stake Throw"): 3 diagonal downward PCA-aligned Wooden Stakes (-35°, -45°, -55°)
+        //      fired inside the Release section!
         //    - Ground Side Special ("Dark Wind"): forward swirling Tornado (`CustomProjectileB_C`) timed to wing flap.
         let mut spawn_count = 0usize;
         let ue5_tornado_t = src.combat.spawns.first().map(|sp| sp.t * (new_len / src.length.max(0.1)));
-        let tornado_t = ue5_tornado_t.unwrap_or(0.50).clamp(0.44, (new_len - 0.14).clamp(0.44, 0.58));
+        let tornado_t = ue5_tornado_t.unwrap_or(0.50).clamp(0.44, 0.58);
         if is_stake_throw {
-            for &(t_sp, off, dir, spd0, spd1) in &[
-                (0.16_f64, (58.0, 96.0), (0.82, -0.57), 1950.0, 2150.0),
-                (0.23_f64, (54.0, 92.0), (0.71, -0.71), 2050.0, 2250.0),
-                (0.30_f64, (48.0, 88.0), (0.57, -0.82), 2150.0, 2350.0),
+            let rel_t = charge_release_t.unwrap_or(0.72);
+            for &(dt_sp, off, dir, spd0, spd1) in &[
+                (0.08_f64, (58.0, 96.0), (0.82, -0.57), 1950.0, 2150.0),
+                (0.14_f64, (54.0, 92.0), (0.71, -0.71), 2050.0, 2250.0),
+                (0.20_f64, (48.0, 88.0), (0.57, -0.82), 2150.0, 2350.0),
             ] {
-                mtg.notifies.push(build_spawner_notify("CustomProjectileA_C", t_sp, off, dir, spd0, spd1));
+                mtg.notifies.push(build_spawner_notify("CustomProjectileA_C", rel_t + dt_sp, off, dir, spd0, spd1));
                 spawn_count += 1;
             }
         } else if is_side_special && !is_air_slot {
@@ -3945,7 +4380,11 @@ fn patch_char_data(
                 vfx_count += 1;
             }
             if let Some(ref tr) = vfx.trail {
-                let tr_dur = (new_len - 0.16).clamp(0.20, 0.60);
+                let tr_dur = if is_down_special {
+                    (down_land_t - 0.06).clamp(0.20, 1.15)
+                } else {
+                    (new_len - 0.22).clamp(0.20, 0.65)
+                };
                 mtg.notifies.push(build_play_vfx_notify(
                     tr,
                     &root_vfx_bone,
@@ -3959,15 +4398,15 @@ fn patch_char_data(
             }
         }
         if is_down_special {
-            let slam_t = if is_air_slot { 0.60 } else { 0.68 };
+            let slam_t = down_land_t + 0.01;
             if let Some(ref imp) = vfx.impact {
                 mtg.notifies.push(build_play_vfx_notify(
                     imp,
                     &root_vfx_bone,
                     slam_t,
-                    0.24,
+                    0.28,
                     [0.0, 0.0, 12.0],
-                    1.25,
+                    1.35,
                     true,
                 ));
                 vfx_count += 1;
@@ -3977,16 +4416,54 @@ fn patch_char_data(
                     sw,
                     &root_vfx_bone,
                     slam_t,
-                    0.22,
-                    [0.0, 0.0, 30.0],
-                    1.10,
+                    0.26,
+                    [0.0, 0.0, 26.0],
+                    1.20,
                     true,
                 ));
                 vfx_count += 1;
             }
-        } else if is_gnd_neutral_special || is_rock_out {
+        } else if is_gnd_neutral_special {
             if let Some(ref sw) = vfx.shockwave {
-                mtg.notifies.push(build_play_vfx_notify(sw, &com_vfx_bone, f_hit, 0.24, [0.0, 0.0, 0.0], 1.15, true));
+                mtg.notifies.push(build_play_vfx_notify(sw, &com_vfx_bone, f_hit, 0.28, [0.0, 0.0, 0.0], 1.15, true));
+                vfx_count += 1;
+            }
+            if let Some(ref mn) = vfx.music_note {
+                mtg.notifies.push(build_play_vfx_notify(
+                    mn,
+                    &com_vfx_bone,
+                    0.18,
+                    (new_len - 0.30).max(0.40),
+                    [0.0, 0.0, 24.0],
+                    1.05,
+                    true,
+                ));
+                vfx_count += 1;
+            }
+        } else if is_rock_out {
+            let rel_t = charge_release_t.unwrap_or(0.68);
+            if let Some(ref sw) = vfx.shockwave {
+                mtg.notifies.push(build_play_vfx_notify(
+                    sw,
+                    &com_vfx_bone,
+                    rel_t + 0.08,
+                    0.28,
+                    [0.0, 0.0, 0.0],
+                    1.20,
+                    true,
+                ));
+                vfx_count += 1;
+            }
+            if let Some(ref mn) = vfx.music_note {
+                mtg.notifies.push(build_play_vfx_notify(
+                    mn,
+                    &com_vfx_bone,
+                    rel_t + 0.06,
+                    0.36,
+                    [0.0, 0.0, 20.0],
+                    1.05,
+                    true,
+                ));
                 vfx_count += 1;
             }
         } else if is_side_special && !is_air_slot {
@@ -4002,12 +4479,32 @@ fn patch_char_data(
                 ));
                 vfx_count += 1;
             }
-        } else if is_gnd_down_atk
-            && let Some(h2_t) = hit1_start
-            && let Some(ref imp) = vfx.impact
-        {
-            mtg.notifies.push(build_play_vfx_notify(imp, &root_vfx_bone, h2_t, 0.20, [0.0, 0.0, 12.0], 0.95, true));
-            vfx_count += 1;
+        } else if is_gnd_down_atk {
+            let rel_t = charge_release_t.unwrap_or(0.52);
+            if let Some(ref imp) = vfx.impact {
+                mtg.notifies.push(build_play_vfx_notify(
+                    imp,
+                    &root_vfx_bone,
+                    rel_t + 0.07,
+                    0.24,
+                    [0.0, 0.0, 12.0],
+                    1.15,
+                    true,
+                ));
+                vfx_count += 1;
+            }
+            if let Some(ref sw) = vfx.shockwave {
+                mtg.notifies.push(build_play_vfx_notify(
+                    sw,
+                    &root_vfx_bone,
+                    rel_t + 0.07,
+                    0.22,
+                    [0.0, 0.0, 22.0],
+                    1.00,
+                    true,
+                ));
+                vfx_count += 1;
+            }
         }
 
         if let Some(sl) = slot_info {
@@ -4026,19 +4523,19 @@ fn patch_char_data(
                 if has_charge_wired { ", CHARGE" } else { "" },
                 if uses_guitar { ", GUITAR" } else { "" },
                 if demon_spawned { ", DEMON" } else { "" },
-                if !s1_spans.is_empty() || !s2_spans.is_empty() { ", STAKES" } else { "" },
+                if !eff_s1_spans.is_empty() || !eff_s2_spans.is_empty() { ", STAKES" } else { "" },
             ));
         }
     }
 
     // Register Marceline's 3 real decoded Bass Riff Finishers reachable from Ground Neutral Special ("Stance Swap"):
-    //   Forward / Neutral / Back -> Power Slide, Up -> Flying Strum, Down -> Shred.
+    //   Forward / Neutral / Back -> Power Slide, Up -> Flying Strum, Down -> Shred Slide (moves forward!).
     let template_group =
         cd.fighter.montages.values().find_map(|m| m.group.clone()).or_else(|| Some("DefaultGroup".into()));
     let bass_finisher_specs: [(&str, &str, f64, &str); 3] = [
-        ("Marceline_BassFinisher_F_Montage", "special_forward_finisher_f", 0.80, "F"),
-        ("Marceline_BassFinisher_U_Montage", "special_forward_finisher_u", 0.82, "U"),
-        ("Marceline_BassFinisher_D_Montage", "special_forward_finisher_d", 0.82, "D"),
+        ("Marceline_BassFinisher_F_Montage", "special_forward_finisher_f", 1.20, "F"),
+        ("Marceline_BassFinisher_U_Montage", "special_forward_finisher_u", 1.20, "U"),
+        ("Marceline_BassFinisher_D_Montage", "special_forward_finisher_d", 1.20, "D"),
     ];
     for (fin_name, needle, fin_len, kind) in bass_finisher_specs {
         let Some(src) = find_decoded_montage(needle) else { continue };
@@ -4059,7 +4556,7 @@ fn patch_char_data(
                 cls: "AnimNotify_SetSubmeshVisibility_C".into(),
                 inst: None,
                 t: 0.0,
-                dur: (fin_len - 0.04).max(0.10),
+                dur: (fin_len - 0.06).max(0.10),
                 state: true,
                 tick: NotifyTick::Queued,
                 track: 6,
@@ -4067,6 +4564,9 @@ fn patch_char_data(
                 seq: None,
                 slot: None,
             });
+        }
+        if let Some(ref mn) = vfx.music_note {
+            fin_notifies.push(build_play_vfx_notify(mn, &com_vfx_bone, 0.08, 0.50, [0.0, 0.0, 20.0], 1.10, true));
         }
         match kind {
             "F" => {
@@ -4110,9 +4610,9 @@ fn patch_char_data(
                         sw,
                         &com_vfx_bone,
                         0.34,
-                        0.24,
+                        0.26,
                         [0.0, 0.0, 0.0],
-                        1.20,
+                        1.25,
                         true,
                     ));
                 }
@@ -4159,30 +4659,31 @@ fn patch_char_data(
                         sw,
                         &com_vfx_bone,
                         0.30,
-                        0.24,
+                        0.26,
                         [0.0, 0.0, 0.0],
-                        1.20,
+                        1.25,
                         true,
                     ));
                 }
             }
             _ => {
-                // Shred: double-hit downward Axe Bass slam shockwave!
+                // Shred Slide (Down Finisher): moves forward sliding on the Axe Bass into a heavy slam shockwave!
+                fin_notifies.push(make_move_cmd_notify(0.08, 0.36, 480.0, 0.0, true));
                 fin_notifies.push(make_custom_hit(
                     fin_len,
-                    0.14,
-                    0.16,
+                    0.12,
+                    0.20,
                     4.5,
                     140.0,
                     0.20,
-                    (0.75, 0.66),
+                    (0.88, 0.47),
                     4,
                     2.05,
-                    &["GuitarHitBox", "DownSweepHitBox", "WideSpinHitBox"],
+                    &["GuitarHitBox", "DownSweepHitBox", "WideSpinHitBox", "FrontSweepHitBox"],
                     Some(Ue5Vacuum {
                         socket: "VacuumFront".into(),
                         offset: (0.0, 0.0),
-                        duration: 0.22,
+                        duration: 0.24,
                         strength: 0.94,
                     }),
                     vfx.hit_normal.as_deref(),
@@ -4194,7 +4695,7 @@ fn patch_char_data(
                     10.5,
                     1850.0,
                     19.5,
-                    (0.62, 0.78),
+                    (0.68, 0.73),
                     10,
                     1.20,
                     &["GuitarHitBox", "DownSweepHitBox", "WideSpinHitBox"],
@@ -4206,7 +4707,7 @@ fn patch_char_data(
                         imp,
                         &root_vfx_bone,
                         0.34,
-                        0.22,
+                        0.24,
                         [0.0, 0.0, 12.0],
                         1.20,
                         true,
@@ -4217,9 +4718,9 @@ fn patch_char_data(
                         sw,
                         &com_vfx_bone,
                         0.34,
-                        0.22,
+                        0.24,
                         [0.0, 0.0, 0.0],
-                        1.15,
+                        1.20,
                         true,
                     ));
                 }
@@ -4234,8 +4735,8 @@ fn patch_char_data(
             fin_notifies.push(Notify {
                 cls: "AnimNotify_BranchWindow_C".into(),
                 inst: None,
-                t: 0.58,
-                dur: (fin_len - 0.58).max(0.10),
+                t: 0.62,
+                dur: (fin_len - 0.62).max(0.10),
                 state: true,
                 tick: NotifyTick::Queued,
                 track: 4,
@@ -4244,13 +4745,14 @@ fn patch_char_data(
                 slot: None,
             });
         }
+        fin_notifies.push(make_movement_stop_notify(0.62, (fin_len - 0.62).max(0.10)));
         cd.fighter.montages.insert(
             fin_name.into(),
             Montage {
                 name: fin_name.into(),
                 length: fin_len,
                 blend_in: 0.05,
-                blend_out: 0.12,
+                blend_out: 0.22,
                 auto_blend_out: true,
                 blend_out_trigger_time: -1.0,
                 blend_out_option: None,
