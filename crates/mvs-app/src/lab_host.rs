@@ -540,6 +540,11 @@ impl LabHost {
         restarts.then(|| (self.menu.session.config.clone(), rolled))
     }
 
+    /// The current match's roll (used for in-place custom-character live `.tune.json` hot-reloads in The Lab).
+    pub fn current_roll(&self) -> LabRoll {
+        self.control.rolled().clone()
+    }
+
     /// The paused menu holds another map: the config and roll its unpause will load (`LabControl::map_ahead`).
     pub fn map_ahead(&mut self, sh: &Shell) -> Option<(LabConfig, LabRoll)> {
         let mut i = LabInputs {

@@ -1044,6 +1044,33 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.peek().is_some_and(|a| a == "--export-char-tune") {
+        return match mvs_import::relaunch::run_export_char_tune(args.skip(1).collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mvs: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.peek().is_some_and(|a| a == "--pack-char-mod") {
+        return match mvs_import::relaunch::run_pack_char_mod(args.skip(1).collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mvs: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.peek().is_some_and(|a| a == "--install-char-mod") {
+        return match mvs_import::relaunch::run_install_char_mod(args.skip(1).collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mvs: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let a = match parse(args) {
         Ok(a) => a,
         Err(e) => {

@@ -561,6 +561,8 @@ pub struct MatchLoop {
     abduct_pending: bool,
     /// The Lab's next match loading on the loader: ahead of its restart, or asked for and waited on.
     lab_next: Option<LabNext>,
+    /// Live `.tune.json` watcher for custom characters in The Lab (`(custom_keys, last_stamp, last_check)`).
+    lab_tune: Option<(Vec<String>, u64, Instant)>,
     /// The level goes on into a Lab restart: its ambience stays.
     keep_level: bool,
     /// The pause menu's elements of the frame, drawn over the match's UI with the menus' fonts.
@@ -1410,6 +1412,19 @@ impl MatchLoop {
         laps.lap("rest");
         laps.notes.push(sh.trim_unused());
         eprintln!("mvs: load {}", laps.line());
+        let lab_tune = if lab.is_some() {
+            let custom_keys: Vec<String> =
+                world.data.chars.iter().filter(|(_, cd)| cd.custom.is_some()).map(|(k, _)| k.clone()).collect();
+            if custom_keys.is_empty() {
+                None
+            } else {
+                let refs: Vec<&str> = custom_keys.iter().map(String::as_str).collect();
+                let stamp = sh.store().map_or(0, |s| mvs_data::tune::stamp_for_chars(s, &refs));
+                Some((custom_keys, stamp, Instant::now()))
+            }
+        } else {
+            None
+        };
         Ok(MatchLoop {
             stage_key: mvs_render::stage::stage_key(&stage),
             world,
@@ -1474,6 +1489,7 @@ impl MatchLoop {
             lab_effect: None,
             abduct_pending: false,
             lab_next: None,
+            lab_tune,
             keep_level: false,
             menu_list: ElementList::default(),
             chat: None,
@@ -2539,11 +2555,38 @@ impl MatchLoop {
         Ok(())
     }
 
+    /// Checks whether any custom character's `.tune.json` file changed on disk and triggers an in-place Lab reload
+    /// (keeping the stage loaded) when it did. No-op when `self.lab_tune` is `None` (all vanilla matches).
+    fn lab_check_tune_reload(&mut self, sh: &mut Shell, force: bool) -> Result<Option<LabStep>> {
+        if self.lab_next.as_ref().is_some_and(|n| n.asked) {
+            return Ok(None);
+        }
+        let Some((keys, stamp, last)) = &mut self.lab_tune else { return Ok(None) };
+        if !force && last.elapsed().as_secs_f64() < 0.75 {
+            return Ok(None);
+        }
+        *last = Instant::now();
+        let Some(store) = sh.store() else { return Ok(None) };
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let now = mvs_data::tune::stamp_for_chars(store, &refs);
+        if now == *stamp {
+            return Ok(None);
+        }
+        *stamp = now;
+        let Some(roll) = self.lab.as_ref().map(LabHost::current_roll) else { return Ok(None) };
+        eprintln!("mvs: detected live .tune.json change for {keys:?} — reloading in Lab");
+        self.lab_next = None;
+        self.lab_swap(sh, roll, false).map(Some)
+    }
+
     /// The Lab's frame: the menu's, its effects on the match. A spawn that changes the roster or the map ends the match
     /// into its restart.
     fn lab_frame(&mut self, sh: &mut Shell) -> Result<LabStep> {
         if let Some(carry) = self.lab_swap_ready(sh)? {
             return Ok(LabStep::Restart(carry));
+        }
+        if let Some(step) = self.lab_check_tune_reload(sh, false)? {
+            return Ok(step);
         }
         let tick = u32::try_from(self.world.flow.tick).unwrap_or(0);
         let Some(lab) = &mut self.lab else { return Ok(LabStep::Stay) };
@@ -2564,7 +2607,12 @@ impl MatchLoop {
                     self.abduct_pending = true;
                     self.lab_ahead(sh);
                 }
-                LabEffect::Reset { starting_damage } => self.lab_reset(sh, &starting_damage),
+                LabEffect::Reset { starting_damage } => {
+                    if let Some(step) = self.lab_check_tune_reload(sh, true)? {
+                        return Ok(step);
+                    }
+                    self.lab_reset(sh, &starting_damage);
+                }
                 LabEffect::MapLoad(roll) => {
                     // OnMapLoadRequested: the cover is up (LabHost); Destroy All Players at the next tick, the music
                     // and ambience out under the cover (the port's own)
