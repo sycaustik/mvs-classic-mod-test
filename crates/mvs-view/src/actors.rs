@@ -37,9 +37,9 @@ use mvs_sim::combat::elem::ElemState;
 use mvs_sim::fighter::FighterId;
 use mvs_sim::names::Name;
 use mvs_sim::registry::entries::ActorHooks;
-use mvs_vfx::math::{rotation_rows, rotator_rows};
+use mvs_vfx::math::{compose_rows, rotation_rows, rotator_rows};
 
-use crate::actor_view::{SkinnedActor, StaticView, Xform, item_rows, xyz};
+use crate::actor_view::{IDENT, SkinnedActor, StaticView, Xform, item_rows, xyz};
 use crate::anim::Clips;
 use crate::blend::BlendSpaces;
 use crate::frame::{ActorPose, MaterialRef, MeshPose};
@@ -716,12 +716,17 @@ pub(crate) struct StaticModel {
 }
 
 /// A projectile's SkeletalMeshComponent the shared path draws (projView's skeletal branch): one of the owner's skin
-/// sub-meshes at the component's relative Z and X scale, in its reference pose, turned by the actor's look.
+/// sub-meshes or actor meshes, placed by its relative transform under the actor's rotation (or `look_yaw`/`look_pitch`
+/// for RotateGate projectiles like Morty's grenade).
 #[derive(Debug)]
 struct SkeletalComp {
     view: SkinnedActor,
+    loc: [f64; 3],
+    rot: Rows,
+    scale: [f64; 3],
     z: f64,
     s: f64,
+    use_actor_rot: bool,
 }
 
 /// A spawned actor's view as it is kept: a rule's, the shared skeletal component, the
@@ -959,10 +964,17 @@ impl ActorViews {
             return View::Shared;
         };
         let scale = pr.scale;
+        let has_rel = (sk.loc[0].abs() > 1e-6 || sk.loc[1].abs() > 1e-6)
+            || sk.rot.iter().zip(IDENT).any(|(a, b)| (a - b).abs() > 1e-6);
+        let use_actor_rot = !pr.rotate_gate && (has_rel || pr.follows);
         View::Skeletal(Box::new(SkeletalComp {
             view: SkinnedActor::new(info, &keys),
+            loc: sk.loc,
+            rot: sk.rot,
+            scale: sk.scale,
             z: sk.loc[2] * f64::from(scale),
             s: sk.scale[0] * f64::from(scale),
+            use_actor_rot,
         }))
     }
 
@@ -1073,20 +1085,37 @@ impl ActorViews {
                     if hidden {
                         continue;
                     }
-                    // UE yaw to the view: the model at rotation.y 0 faces UE +X (yaw -90 is rotation.y +90)
-                    let q = yaw_pitch(f64::from(-pr.look_yaw.to_radians()), f64::from(pr.look_pitch.to_radians()));
-                    let root = math::compose(
-                        [
-                            0.0,
-                            lerp(f64::from(pr.prev_y), f64::from(pr.y)) / 100.0,
-                            -lerp(f64::from(pr.prev_x), f64::from(pr.x)) / 100.0,
-                        ],
-                        [0.0, 0.0, 0.0, 1.0],
-                        [1.0; 3],
-                    );
-                    let local = math::compose([0.0, sc.z / 100.0, 0.0], q, [sc.s; 3]);
-                    let m = math::to_ue(&math::mul(&root, &local));
-                    sc.view.set(&mat_xform(&m));
+                    if sc.use_actor_rot {
+                        let actor_r = actor_rot(w, pr);
+                        let x = lerp(f64::from(pr.prev_x), f64::from(pr.x));
+                        let y = lerp(f64::from(pr.prev_y), f64::from(pr.y));
+                        let mut at = [0.0, -x, y];
+                        for k in 0..3 {
+                            at[k] += scale
+                                * (sc.loc[0] * actor_r[k] + sc.loc[1] * actor_r[3 + k] + sc.loc[2] * actor_r[6 + k]);
+                        }
+                        let xf = Xform {
+                            loc: at,
+                            rot: compose_rows(&sc.rot, &actor_r),
+                            scale: [sc.scale[0] * scale, sc.scale[1] * scale, sc.scale[2] * scale],
+                        };
+                        sc.view.set(&xf);
+                    } else {
+                        // UE yaw to the view: the model at rotation.y 0 faces UE +X (yaw -90 is rotation.y +90)
+                        let q = yaw_pitch(f64::from(-pr.look_yaw.to_radians()), f64::from(pr.look_pitch.to_radians()));
+                        let root = math::compose(
+                            [
+                                0.0,
+                                lerp(f64::from(pr.prev_y), f64::from(pr.y)) / 100.0,
+                                -lerp(f64::from(pr.prev_x), f64::from(pr.x)) / 100.0,
+                            ],
+                            [0.0, 0.0, 0.0, 1.0],
+                            [1.0; 3],
+                        );
+                        let local = math::compose([0.0, sc.z / 100.0, 0.0], q, [sc.s; 3]);
+                        let m = math::to_ue(&math::mul(&root, &local));
+                        sc.view.set(&mat_xform(&m));
+                    }
                     let mut meshes = Vec::new();
                     sc.view.draw(&mut meshes);
                     out.push(ActorPose { meshes, actor: Some(a), bones: Vec::new(), second: None });
