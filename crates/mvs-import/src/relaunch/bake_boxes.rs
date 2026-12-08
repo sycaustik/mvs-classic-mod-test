@@ -228,7 +228,7 @@ fn find_bone_ci(bones: &[String], query: &str) -> Option<usize> {
     bones.iter().position(|b| b == query).or_else(|| bones.iter().position(|b| b.eq_ignore_ascii_case(query)))
 }
 
-fn find_bone_fuzzy(bones: &[String], exact: &[&str], contains: &[&str]) -> Option<usize> {
+pub(crate) fn find_bone_fuzzy(bones: &[String], exact: &[&str], contains: &[&str]) -> Option<usize> {
     for e in exact {
         if let Some(i) = find_bone_ci(bones, e) {
             return Some(i);

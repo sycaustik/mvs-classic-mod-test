@@ -40,7 +40,8 @@ use crate::kinds::fighter::draws::SkinMesh;
 use crate::kinds::object::OBJECT_KIND_VERSION;
 use crate::kinds::text::{GAME_CULTURE, TEXT_KIND_VERSION};
 use crate::relaunch::bake_boxes::{
-    BakeShapeDef, bake_relaunch_boxes, build_default_shapes, most_weighted_bone, weapon_bone_local_offsets,
+    BakeShapeDef, bake_relaunch_boxes, build_default_shapes, find_bone_fuzzy, most_weighted_bone,
+    weapon_bone_local_offsets,
 };
 use crate::relaunch::encode_anim::encode_ue_anim_sequence;
 use crate::relaunch::encode_mesh::encode_ue_skeletal_mesh;
@@ -99,33 +100,15 @@ struct StakeShot {
     max_speed: f64,
 }
 
-/// One Stake Throw section's stakes. Forward throws fan from level to 30 degrees down, down throws from 30 to 60.
+/// One Stake Throw section's stakes, thrown one after another along one line: forward 12 degrees down, or 45
+/// degrees down with the stick held down.
 fn stake_shots(count: usize, down: bool) -> Vec<StakeShot> {
-    const LEVEL: (f64, f64) = (1.0, 0.0);
-    const D8: (f64, f64) = (0.990, -0.139);
-    const D15: (f64, f64) = (0.966, -0.259);
-    const D22: (f64, f64) = (0.927, -0.375);
-    const D30: (f64, f64) = (0.866, -0.5);
-    const D38: (f64, f64) = (0.788, -0.616);
-    const D45: (f64, f64) = (0.707, -0.707);
-    const D52: (f64, f64) = (0.616, -0.788);
-    const D60: (f64, f64) = (0.5, -0.866);
-    let dirs: &[(f64, f64)] = match (count, down) {
-        (1, false) => &[D15],
-        (2, false) => &[D8, D22],
-        (_, false) => &[LEVEL, D15, D30],
-        (1, true) => &[D45],
-        (2, true) => &[D38, D52],
-        (_, true) => &[D30, D45, D60],
-    };
-    const TIMES: [f64; 3] = [0.08, 0.13, 0.18];
-    const OFFSETS: [(f64, f64); 3] = [(58.0, 96.0), (54.0, 92.0), (48.0, 88.0)];
-    dirs.iter()
-        .enumerate()
-        .map(|(i, &d)| {
-            let spd = 1950.0 + 100.0 * i as f64;
-            StakeShot { t: TIMES[i], offset: OFFSETS[i], dir: d, speed: spd, max_speed: spd + 200.0 }
-        })
+    const FORWARD: (f64, f64) = (0.978, -0.208);
+    const DOWN: (f64, f64) = (0.707, -0.707);
+    const GAP: f64 = 0.07;
+    let dir = if down { DOWN } else { FORWARD };
+    (0..count.clamp(1, 3))
+        .map(|i| StakeShot { t: 0.08 + GAP * i as f64, offset: (56.0, 94.0), dir, speed: 2050.0, max_speed: 2250.0 })
         .collect()
 }
 
@@ -2783,6 +2766,12 @@ fn patch_char_data(
                 .cloned()
         })
         .unwrap_or_else(|| root_vfx_bone.clone());
+    let wrist_bone = |exact: &[&str], contains: &[&str]| -> Option<String> {
+        let bones = &body_mesh?.ref_skeleton.bones;
+        find_bone_fuzzy(bones, exact, contains).map(|i| bones[i].clone())
+    };
+    let r_wrist_bone = wrist_bone(&["fml_un_R_wrist", "hand_r"], &["r_wrist", "r_hand"]);
+    let l_wrist_bone = wrist_bone(&["fml_un_L_wrist", "hand_l"], &["l_wrist", "l_hand"]);
 
     let jab_step2_montage: Option<String> = move_slots
         .iter()
@@ -3469,6 +3458,7 @@ fn patch_char_data(
         // Always replace ALL donor movement/gravity/friction/air-control/flying-mode notifies on stitched specials
         // (or whenever UE5 provided moves) so donor Shaggy physics NEVER suppress Bat movement!
         if !src.combat.moves.is_empty()
+            || is_air_forward_atk
             || is_up_special
             || is_down_special
             || is_side_special
@@ -4047,15 +4037,9 @@ fn patch_char_data(
                 mtg.notifies.push(make_gravity_notify(s0, 0.22, 0.60));
                 move_count += 1;
             }
-        } else if is_gnd_down_atk || is_rock_out {
-            // Clean stationary Ground Down Smash & Air Neutral Rock Out (a slow fall while charging, a short hang
-            // through the strum).
-            if is_rock_out {
-                let rel_t = charge_release_t.unwrap_or(ROCK_OUT_RELEASE_T);
-                mtg.notifies.push(make_gravity_notify(0.04, (rel_t - 0.04).max(0.10), 0.55));
-                mtg.notifies.push(make_gravity_notify(rel_t, 0.24, 0.80));
-                move_count += 2;
-            }
+        } else if is_gnd_down_atk || is_rock_out || is_air_forward_atk {
+            // No movement of their own: Ground Down Smash stands still, and Rock Out! and Air Forward keep the
+            // fighter's fall and drift (her gravity and momentum stay as they were when the move started).
         } else {
             for mv in &src.combat.moves {
                 let mut n = build_move_notify(mv);
@@ -4500,19 +4484,42 @@ fn patch_char_data(
         } else {
             s2_spans.clone()
         };
-        if !eff_s1_spans.is_empty()
-            && let Some(ref st1) = stake1_mesh_short
-        {
+        // Held stakes hang on her wrists (Stake 1 right, Stake 2 left, as the stake colliders resolve), unanimated:
+        // the stake meshes' own bones are not in her clips, so sampling the montage onto them left each stake in its
+        // rest pose at her root, under her feet. No wrist bone: no held stake.
+        let emit_held_stake = |notifies: &mut Vec<Notify>, mesh_short: &str, bone: &str, t_start: f64, dur_raw: f64| {
+            let t0 = if t_start < 0.03 { 0.0 } else { t_start.clamp(0.0, (new_len - 0.04).max(0.0)) };
+            let mut bp = DataProps::new();
+            bp.insert("Mesh".into(), DataValue::Str(mesh_short.to_owned()));
+            bp.insert("Animation".into(), DataValue::Str(String::new()));
+            bp.insert("AnimStartTime".into(), DataValue::Num(0.0));
+            bp.insert("LoopAnimation".into(), DataValue::Bool(false));
+            bp.insert("Socket".into(), DataValue::Str(bone.to_owned()));
+            bp.insert("HideOwnerBody".into(), DataValue::Bool(false));
+            bp.insert("LockRoot".into(), DataValue::Bool(false));
+            notifies.push(Notify {
+                cls: "AnimNotify_SubMeshSpawn_C".into(),
+                inst: None,
+                t: t0,
+                dur: dur_raw.clamp(0.04, (new_len - t0).max(0.04)),
+                state: true,
+                tick: NotifyTick::Queued,
+                track: 7,
+                p: bp,
+                seq: None,
+                slot: None,
+            });
+        };
+        if let (Some(st1), Some(bone)) = (stake1_mesh_short.as_deref(), r_wrist_bone.as_deref()) {
             for &(ss, sdur) in &eff_s1_spans {
-                emit_spawned_layer(&mut mtg.notifies, st1, mname.as_str(), false, false, ss, sdur);
+                emit_held_stake(&mut mtg.notifies, st1, bone, ss, sdur);
             }
         }
-        if !eff_s2_spans.is_empty()
-            && let Some(ref st2) = stake2_mesh_short
-            && stake1_mesh_short.as_deref() != Some(st2.as_str())
+        if let (Some(st2), Some(bone)) = (stake2_mesh_short.as_deref(), l_wrist_bone.as_deref())
+            && stake1_mesh_short.as_deref() != Some(st2)
         {
             for &(ss, sdur) in &eff_s2_spans {
-                emit_spawned_layer(&mut mtg.notifies, st2, mname.as_str(), false, false, ss, sdur);
+                emit_held_stake(&mut mtg.notifies, st2, bone, ss, sdur);
             }
         }
 
