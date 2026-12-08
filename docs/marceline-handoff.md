@@ -229,3 +229,24 @@ affect vanilla Open Beta fighters.
 Here is the first thing I want to test and fix on Marceline:
 [describe the move / animation / hitbox / feel issue here]
 ```
+
+---
+
+## 9. Current State (December 2026)
+
+- **Install without importing:** a `.mvschar` in `data\mods\` installs when the game opens the store (again only when
+  the file changes); dragging a `.mvschar` or `<key>.tune.json` onto `MVSC Launcher.exe` or the game copies it there.
+  Log: `data\mods\mvschar-install.log`.
+- **Re-importing** (only after importer changes): the Relaunch install is at
+  `D:\SteamLibrary\steamapps\common\MultiVersus`. The import removes a stale `<store>\chars\<key>.tune.json`, but a
+  `data\mods\marceline.tune.json` still overrides the new montages: delete or re-export it after every import.
+- **Rock Out! (Air Neutral Attack):** chargeable (0.08..0.54), release at 1.25x, two shockwave rings, no gravity or
+  movement notifies (keeps fall and drift).
+- **Stake Throw (Air Neutral Special):** sections `Release` / `Release2` / `Release3` (+ `Down` variants), picked at
+  release by `Charge100Percent_C`, `ChargeOver50Percent_C` and `DownStickCondition_C`; stakes leave 0.07 s apart on
+  one line. Store via `Comp_HoldCharge` (hold, consume and picks are branching points). Store reported not working:
+  verify with a jump / air dodge cancel while one is still available.
+- **Held stakes** hang on the wrist bones (Stake 1 right, Stake 2 left), unanimated; orientation unverified (adjust
+  the `AnimNotify_SubMeshSpawn_C` `Offset` in the tune).
+- **Air Forward:** no movement notifies (keeps momentum).
+- **Open:** up-aim for stakes (the sim has no up-stick condition), stake hold orientation, store verification.
