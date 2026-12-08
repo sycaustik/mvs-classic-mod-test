@@ -402,7 +402,11 @@ fn hold_charge_set_begin(w: &mut World, f: FighterId, n: NotifyRef, _idx: i32) {
     let c = charge_number(w, f, n);
     let clear = notify_of(w, f, n).and_then(|nt| nt.p.get("ClearCharge")).and_then(Value::as_bool).unwrap_or(false);
     if clear {
-        let v = get_charge_value(w, f, c);
+        // AtMaxCharge is a full pack whatever the pack holds (a full hold cut before its end banked it).
+        let mut v = get_charge_value(w, f, c);
+        if v.has && w.fighter(f).charge.hold_charge.as_ref().is_some_and(|h| h.at_max) {
+            v.pct = 1.0;
+        }
         if v.has && v.pct > 0.0 {
             let max_dmg = notify_of(w, f, n)
                 .and_then(|nt| nt.p.get("MaxDamageMultiplier"))
