@@ -101,13 +101,19 @@ fn main() -> ExitCode {
             }
         };
     }
-    let o = match parse(args) {
+    // (a `.mvschar` or `<key>.tune.json` dragged onto the launcher: copied into the mods folder, installed when the
+    // game opens the store)
+    let (dropped, args) = mvs_app::char_mods::take_dropped(args.collect());
+    let o = match parse(args.into_iter()) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("mvs-launcher: {e}\nusage: {USAGE}");
             return ExitCode::from(2);
         }
     };
+    for n in mvs_app::char_mods::copy_dropped(&o.data, &dropped) {
+        eprintln!("mvs-launcher: {n}");
+    }
     match run(&o) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

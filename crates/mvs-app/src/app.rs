@@ -259,6 +259,10 @@ impl Shell {
             return Err(Error::Match("a store is open already".into()));
         };
         eprintln!("mvs: {} on {}", dir.display(), gpu.adapter);
+        // (character bundles dropped in the mods folder, installed before the store's packs are read)
+        for n in crate::char_mods::install_dropped(dir) {
+            eprintln!("mvs: {n}");
+        }
         // (one store for every part: its packs and its cache shared)
         let store = Store::open(dir)?;
         let assets = Assets::open(store.clone(), gpu)?;

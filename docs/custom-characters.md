@@ -88,3 +88,13 @@ and tagged properties, LWC double-precision transforms/bounds, `FIoContainerHead
 - `USkeletalMesh` (including UE5 16-bit bone weights) → MVS Classic `MVM1`
 - `UMaterialInstanceConstant` → re-parented onto an Open Beta donor character `MVMT` from the player's own base store
   (preserving D3D11 cel-shading, outlines, team colors, and hitflash with live preshader re-evaluation)
+
+## Dropping in a character bundle
+A character imported once can be packed into one file (`mvs --pack-char-mod <key>`, a `.mvschar`) and installed
+without a Relaunch install:
+
+- Put the `.mvschar` in `<data>/mods` (beside `<data>/store`), or drag it onto `MVSC Launcher.exe` or the game, which
+  copy it there. The game installs it when it opens the store, and again only when the file changes. Each install
+  and any error is noted in `<data>/mods/mvschar-install.log`.
+- A `<key>.tune.json` dragged onto either is copied into `<data>/mods` too, where it is the character's live tune.
+  It overrides the bundle's montages, so remove or export it again after installing a newer bundle.

@@ -6,6 +6,7 @@ pub mod app;
 pub mod apply;
 pub mod audio;
 pub mod backdrop;
+pub mod char_mods;
 pub mod console;
 pub mod fps;
 pub mod gauntlet;
